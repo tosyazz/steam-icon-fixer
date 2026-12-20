@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -72,7 +73,11 @@ def build(*, console: bool = False, portable: bool = False) -> Path:
         "--noconfirm",
         "--clean",
         "--onefile",
-        "--collect-all",
+        "--optimize",
+        "2",
+        "--additional-hooks-dir",
+        str(ROOT / "scripts" / "hooks"),
+        "--collect-data",
         "customtkinter",
         "--icon",
         str(PACKAGE_DIR / "app.ico"),
@@ -92,14 +97,26 @@ def build(*, console: bool = False, portable: bool = False) -> Path:
         cmd.append("--windowed")
 
     cmd.append(str(ENTRY_SCRIPT))
+    env = os.environ.copy()
+    if sys.platform == "win32":
+        # Do not collect DLLs from unrelated apps installed on the build host.
+        windows = Path(os.environ["SYSTEMROOT"])
+        env["PATH"] = os.pathsep.join(map(str, (
+            Path(sys.executable).parent, Path(sys.base_prefix), Path(sys.base_prefix) / "DLLs",
+            windows / "System32", windows,
+        )))
     try:
-        subprocess.run(cmd, cwd=ROOT, check=True)
+        subprocess.run(cmd, cwd=ROOT, env=env, check=True)
     finally:
         ENTRY_SCRIPT.unlink(missing_ok=True)
 
     artifact = DIST_DIR / f"{exe_name}.exe"
     if artifact.is_file():
-        sha256 = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        digest = hashlib.sha256()
+        with artifact.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        sha256 = digest.hexdigest()
         (DIST_DIR / f"{exe_name}.exe.sha256").write_text(
             f"{sha256}  {artifact.name}\n",
             encoding="utf-8",

@@ -31,11 +31,10 @@ def is_valid_ico_bytes(data: bytes) -> bool:
         if image_offset < header_end or image_offset + bytes_in_res > len(data):
             return False
 
-        payload = data[image_offset : image_offset + bytes_in_res]
-        if payload.startswith(PNG_SIGNATURE):
+        if data.startswith(PNG_SIGNATURE, image_offset, image_offset + bytes_in_res):
             valid_entries += 1
-        elif len(payload) >= 40:
-            bi_size = struct.unpack_from("<I", payload, 0)[0]
+        elif bytes_in_res >= 40:
+            bi_size = struct.unpack_from("<I", data, image_offset)[0]
             if bi_size in (12, 40, 52, 56, 108, 124):
                 valid_entries += 1
 
@@ -96,17 +95,13 @@ def _wrap_png_as_ico(png_bytes: bytes) -> bytes | None:
     return header + entry + png_bytes
 
 
-def convert_image_bytes_to_ico(data: bytes, output_path: Path) -> bool:
-    """Convert raw image or ICO bytes into a valid multi-resolution .ico file."""
+def _encode_ico(data: bytes) -> bytes | None:
     if not data:
-        return False
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+        return None
 
     # Already a valid ICO binary: preserve verbatim
     if is_valid_ico_bytes(data):
-        output_path.write_bytes(data)
-        return True
+        return data
 
     # Preferred path: Pillow multi-resolution RGBA square ICO
     try:
@@ -114,14 +109,14 @@ def convert_image_bytes_to_ico(data: bytes, output_path: Path) -> bool:
 
         with Image.open(BytesIO(data)) as img:
             rgba = img.convert("RGBA")
+            # Bound the square canvas even for very wide Steam header art.
+            if max(rgba.size) > 256:
+                rgba.thumbnail((256, 256), Image.Resampling.LANCZOS)
             w, h = rgba.size
-            if w <= 0 or h <= 0:
-                return False
-
             if w != h:
                 side = max(w, h)
                 canvas = Image.new("RGBA", (side, side), (0, 0, 0, 0))
-                canvas.paste(rgba, ((side - w) // 2, (side - h) // 2), rgba)
+                canvas.paste(rgba, ((side - w) // 2, (side - h) // 2))
                 rgba = canvas
 
             if rgba.width < 256:
@@ -131,23 +126,28 @@ def convert_image_bytes_to_ico(data: bytes, output_path: Path) -> bool:
             rgba.save(buf, format="ICO", sizes=ICON_SIZES)
             ico_bytes = buf.getvalue()
             if is_valid_ico_bytes(ico_bytes):
-                output_path.write_bytes(ico_bytes)
-                return True
+                return ico_bytes
     except ImportError:
-        pass
+        # Only use the fallback if Pillow is unavailable, not after a decode error.
+        wrapped = _wrap_png_as_ico(data)
+        return wrapped if wrapped and is_valid_ico_bytes(wrapped) else None
     except Exception:
-        pass
-
-    # Pure-Python fallback for PNG inputs when Pillow is unavailable
-    wrapped = _wrap_png_as_ico(data)
-    if wrapped and is_valid_ico_bytes(wrapped):
-        output_path.write_bytes(wrapped)
-        return True
-
-    return False
+        return None
+    return None
 
 
-def convert_image_file_to_ico(source_path: Path, output_path: Path) -> bool:
+def convert_image_bytes_to_ico(data: bytes, output_path: Path | None) -> bool:
+    """Convert an icon, or validate conversion without writing when previewing."""
+    ico = _encode_ico(data)
+    if not ico:
+        return False
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(ico)
+    return True
+
+
+def convert_image_file_to_ico(source_path: Path, output_path: Path | None) -> bool:
     """Read an image or .ico file from disk and write a validated .ico file."""
     try:
         raw = source_path.read_bytes()

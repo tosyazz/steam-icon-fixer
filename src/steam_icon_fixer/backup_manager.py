@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -9,14 +10,31 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
+from .app_dirs import directory_is_writable, portable_data_dirs
 from .models import BackupItem, BackupSnapshot
 
 
 def get_default_backup_root() -> Path:
+    """Return the first folder that can hold snapshots.
+
+    Prefer ``%LOCALAPPDATA%\\SteamIconFixer\\backups``.  When that location is
+    not writable (restricted accounts, or a portable copy running inside a
+    writable folder while %LOCALAPPDATA% is denied) use a folder next to the
+    program or in the working directory, so repairs can still be rolled back.
+    """
     local_app_data = os.environ.get("LOCALAPPDATA")
     if local_app_data:
-        return Path(local_app_data) / "SteamIconFixer" / "backups"
-    return Path.home() / ".steam_icon_fixer" / "backups"
+        primary = Path(local_app_data) / "SteamIconFixer" / "backups"
+    else:
+        primary = Path.home() / ".steam_icon_fixer" / "backups"
+    for candidate in (primary, *portable_data_dirs("backups")):
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            continue
+        if directory_is_writable(candidate):
+            return candidate
+    return primary
 
 
 class BackupSession:
@@ -47,7 +65,7 @@ class BackupSession:
         shutil.copy2(target, self.files_dir / rel_name)
         self.items.append(
             BackupItem(
-                original_path=str(target),
+                original_path=str(target.absolute()),
                 operation="modified",
                 backup_relpath=f"files/{rel_name}",
             )
@@ -60,11 +78,18 @@ class BackupSession:
             return
         self._seen_paths.add(key)
 
+        try:
+            stamp = target.stat().st_mtime_ns
+            digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        except OSError:
+            # The shortcut might already have moved; never guess its new location.
+            stamp = digest = None
         self.items.append(
             BackupItem(
-                original_path=str(target),
+                original_path=str(target.absolute()),
                 operation="created",
-                backup_relpath=None,
+                created_sha256=digest,
+                created_mtime_ns=stamp,
             )
         )
 
@@ -118,6 +143,8 @@ class BackupManager:
                         original_path=item["original_path"],
                         operation=item["operation"],
                         backup_relpath=item.get("backup_relpath"),
+                        created_sha256=item.get("created_sha256"),
+                        created_mtime_ns=item.get("created_mtime_ns"),
                     )
                     for item in data.get("items", [])
                 ]
@@ -130,7 +157,7 @@ class BackupManager:
                         items=items,
                     )
                 )
-            except (OSError, KeyError, json.JSONDecodeError, TypeError):
+            except (OSError, KeyError, ValueError, AttributeError, TypeError):
                 continue
 
         snapshots.sort(key=lambda s: s.created_at, reverse=True)
@@ -141,6 +168,37 @@ class BackupManager:
             if snap.backup_id == backup_id:
                 return snap
         return None
+
+    @staticmethod
+    def _created_target(item: BackupItem) -> Path | None:
+        """Return the created .url file only while it still has the recorded content."""
+        target = Path(item.original_path)
+        if not target.is_absolute():
+            return None
+        if target.suffix.lower() != ".url" or target.is_symlink():
+            return None
+        if not target.is_file() or not item.created_sha256:
+            return None
+        try:
+            digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        except OSError:
+            return None
+        return target if digest == item.created_sha256 else None
+
+    @staticmethod
+    def _safe_backup_source(snapshot: BackupSnapshot, backup_relpath: str) -> Path | None:
+        """Resolve a manifest-relative backup without allowing it to escape the snapshot."""
+        raw = snapshot.snapshot_dir / backup_relpath
+        if raw.is_symlink():
+            return None
+        try:
+            root = snapshot.snapshot_dir.resolve(strict=True)
+            src = raw.resolve(strict=True)
+        except OSError:
+            return None
+        if not src.is_relative_to(root) or not src.is_file():
+            return None
+        return src
 
     def restore_backup(self, backup_id: str) -> tuple[int, int, list[Path]]:
         """Restore a backup snapshot.
@@ -157,15 +215,19 @@ class BackupManager:
 
         for item in snapshot.items:
             target = Path(item.original_path)
+            # Snapshots only ever contain shortcut files; ignore anything else
+            # a hand-edited or corrupted manifest might point at.
+            if not target.is_absolute() or target.suffix.lower() != ".url":
+                continue
             if item.operation == "modified" and item.backup_relpath:
-                src = snapshot.snapshot_dir / item.backup_relpath
-                if src.is_file():
-                    target.parent.mkdir(parents=True, exist_ok=True)
+                src = self._safe_backup_source(snapshot, item.backup_relpath)
+                if src is not None and not target.is_symlink() and target.parent.is_dir():
                     shutil.copy2(src, target)
                     restored += 1
                     touched.append(target)
             elif item.operation == "created":
-                if target.is_file():
+                target = self._created_target(item)
+                if target is not None:
                     target.unlink()
                     removed += 1
 

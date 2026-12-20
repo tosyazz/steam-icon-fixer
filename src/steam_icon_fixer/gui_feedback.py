@@ -48,7 +48,13 @@ class Feedback(tk.Canvas):
         self._alert = self.create_text(0, 0, text="!")
         self.bind("<Configure>", self.relayout)
         self.bind("<Button-1>", self._details)
-        self.bind("<Destroy>", lambda _: self._cancel())
+        # This native Tk canvas does not receive CustomTkinter color updates on its own.
+        ctk.AppearanceModeTracker.add(self.relayout)
+        self.bind("<Destroy>", self._on_destroy)
+
+    def _on_destroy(self, _event):
+        ctk.AppearanceModeTracker.remove(self.relayout)
+        self._cancel()
 
     def _cancel(self):
         if self._delay is not None:

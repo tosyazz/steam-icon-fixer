@@ -62,11 +62,18 @@ def read_preview(entry: ShortcutEntry) -> Image.Image | None:
         path = Path(os.path.expandvars(entry.icon_file))
         if path.suffix.lower() == ".ico":
             try:
-                with Image.open(path, formats=("ICO",)) as icon_im:
-                    return icon_im.convert("RGBA").resize((80, 80), Image.Resampling.LANCZOS)
+                stat = path.stat()
+                return _cached_preview(path, stat.st_mtime_ns, stat.st_size)
             except (OSError, ValueError, IndexError, SyntaxError, Image.DecompressionBombError):
                 pass  # A preview can disappear or be unreadable after diagnosis.
     return None
+
+
+@lru_cache(maxsize=128)
+def _cached_preview(path: Path, mtime_ns: int, size: int) -> Image.Image:
+    """Reuse decoded pixels across scans, invalidated by file time or size."""
+    with Image.open(path, formats=("ICO",)) as icon_im:
+        return icon_im.convert("RGBA").resize((80, 80), Image.Resampling.LANCZOS)
 
 
 @lru_cache(maxsize=96)

@@ -27,3 +27,10 @@ desktop.ini
 # Local runtime backups / cache
 backups/
 *.log
+SteamIconFixer*/
+_MEI*/
+pytest-of-*/
+
+# Local working notes (not part of the public repository)
+HANDOFF*.md
+*_HANDOFF.md

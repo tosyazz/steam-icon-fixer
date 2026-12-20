@@ -19,13 +19,10 @@ class ShortcutStatus(str, Enum):
 
 
 class IconSource(str, Enum):
-    """Source from which a replacement icon was obtained."""
+    """Where Steam's official desktop clienticon ICO was found."""
 
     STEAM_GAMES_CACHE = "steam_games_cache"
-    LIBRARY_CACHE = "library_cache"
     STEAM_CDN = "steam_cdn"
-    GAME_EXE_EXTRACTED = "game_exe_extracted"
-    GAME_EXE_DIRECT = "game_exe_direct"
     NONE = "none"
 
 
@@ -39,6 +36,7 @@ class SteamGame:
     library_path: Path
     state_flags: int = 4
     is_tool: bool = False
+    manifest_name: str = ""
 
     @property
     def game_dir(self) -> Path:
@@ -123,12 +121,14 @@ class CreateShortcutResult:
     source: IconSource = IconSource.NONE
     icon_file: str | None = None
     message: str = ""
+    access_denied: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "appid": self.game.appid,
             "name": self.game.name,
             "target_path": str(self.target_path),
+            "access_denied": self.access_denied,
             "success": self.success,
             "source": self.source.value,
             "icon_file": self.icon_file,
@@ -143,6 +143,8 @@ class BackupItem:
     original_path: str
     operation: str  # "modified" or "created"
     backup_relpath: str | None = None
+    created_sha256: str | None = None
+    created_mtime_ns: int | None = None
 
 
 @dataclass(slots=True)
@@ -167,6 +169,8 @@ class BackupSnapshot:
                     "original_path": item.original_path,
                     "operation": item.operation,
                     "backup_relpath": item.backup_relpath,
+                    "created_sha256": item.created_sha256,
+                    "created_mtime_ns": item.created_mtime_ns,
                 }
                 for item in self.items
             ],

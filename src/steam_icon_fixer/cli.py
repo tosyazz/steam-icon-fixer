@@ -10,7 +10,7 @@ from typing import Sequence
 
 from . import __version__
 from .i18n import Translator
-from .service import SteamIconFixerService
+from .models import CreateShortcutResult, IconSource, SteamGame
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -39,11 +39,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_fix.add_argument("--dirs", nargs="+", type=Path, default=None, help="Directories to scan")
     p_fix.add_argument("--recursive", action="store_true", help="Scan subdirectories recursively")
     p_fix.add_argument("--no-online", action="store_true", help="Disable Steam CDN online download")
-    p_fix.add_argument("--no-exe", action="store_true", help="Disable game .exe icon extraction fallback")
     p_fix.add_argument("--force", action="store_true", help="Re-resolve healthy shortcuts too")
     p_fix.add_argument("--dry-run", action="store_true", help="Preview changes without modifying files")
-    p_fix.add_argument("--no-refresh", action="store_true", help="Skip Windows icon cache refresh")
-    p_fix.add_argument("--deep-refresh", action="store_true", help="Rebuild Explorer iconcache_*.db after repair")
+    refresh_group = p_fix.add_mutually_exclusive_group()
+    refresh_group.add_argument("--no-refresh", action="store_true", help="Skip Windows icon cache refresh")
+    refresh_group.add_argument("--deep-refresh", action="store_true", help="Rebuild Explorer iconcache_*.db after repair")
     p_fix.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
     # create
@@ -53,9 +53,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_create.add_argument("--appids", nargs="+", default=None, help="Specific Steam AppIDs to create")
     p_create.add_argument("--include-tools", action="store_true", help="Include tools / redistributables")
     p_create.add_argument("--no-online", action="store_true", help="Disable Steam CDN online download")
-    p_create.add_argument("--no-exe", action="store_true", help="Disable game .exe icon extraction fallback")
     p_create.add_argument("--dry-run", action="store_true", help="Preview creation without writing files")
     p_create.add_argument("--no-refresh", action="store_true", help="Skip Windows icon cache refresh")
+    p_create.add_argument(
+        "--request-access", action="store_true",
+        help="Ask Windows for permission if creating a new shortcut is denied",
+    )
     p_create.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
     # backups
@@ -84,7 +87,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _print_json(obj: object) -> None:
-    print(json.dumps(obj, ensure_ascii=False, indent=2))
+    # Escapes preserve all names even when Windows pipes use a legacy code page.
+    print(json.dumps(obj, ensure_ascii=True, indent=2))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -100,6 +104,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             steam_path=args.steam_path,
             backup_root=args.backup_dir,
         )
+
+    from .service import SteamIconFixerService
+
+    # Localized titles can contain characters outside the console's legacy code page.
+    if sys.stdout is sys.__stdout__ and getattr(sys.stdout, "errors", None) == "strict":
+        sys.stdout.reconfigure(errors="backslashreplace")
 
     tr = Translator(args.lang)
     service = SteamIconFixerService(
@@ -135,13 +145,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         results, snapshot = service.repair_shortcuts(
             entries,
             allow_online=not args.no_online,
-            allow_exe_fallback=not args.no_exe,
             force=args.force,
             dry_run=args.dry_run,
             auto_refresh=(not args.no_refresh) and (not args.deep_refresh),
         )
-        if args.deep_refresh and not args.dry_run:
-            service.refresh_cache(deep=True)
+        refresh_ok = True
+        if args.deep_refresh and any(r.action == "repaired" for r in results):
+            refresh_ok, reason = service.refresh_cache(deep=True)
+            if not refresh_ok:
+                print(tr.t(reason), file=sys.stderr)
 
         repaired = sum(1 for r in results if r.action in ("repaired", "dry_run"))
         skipped = sum(1 for r in results if r.action == "skipped")
@@ -158,7 +170,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "results": [r.to_dict() for r in results],
                 }
             )
-            return 0 if failed == 0 else 1
+            return 0 if failed == 0 and refresh_ok else 1
 
         for r in results:
             if r.action in ("repaired", "dry_run"):
@@ -171,19 +183,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         if snapshot:
             print(tr.t("backup_created", backup_id=snapshot.backup_id, count=len(snapshot.items)))
         print(tr.t("fix_summary", repaired=repaired, skipped=skipped, failed=failed))
-        return 0 if failed == 0 else 1
+        return 0 if failed == 0 and refresh_ok else 1
 
     if args.command == "create":
         dest = args.dest or service.default_desktop_dir()
-        missing, total = service.find_missing_shortcuts(dest, include_tools=args.include_tools)
+        unknown: list[str] = []
+        if not args.appids:
+            missing, total = service.find_missing_shortcuts(dest, include_tools=args.include_tools)
 
         if args.appids:
-            wanted = set(args.appids)
+            wanted = dict.fromkeys(
+                str(int(appid)) if appid.isascii() and appid.isdigit() else appid
+                for appid in args.appids
+            )
             all_games = service.list_installed_games(include_tools=True)
-            targets = [all_games[a] for a in args.appids if a in all_games]
+            targets = [all_games[a] for a in wanted if a in all_games]
             unknown = [a for a in wanted if a not in all_games]
-            if unknown and not args.json:
-                print(f"Warning: AppID(s) not installed locally: {', '.join(sorted(unknown))}", file=sys.stderr)
         elif args.all:
             targets = missing
         else:
@@ -207,10 +222,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             targets,
             dest,
             allow_online=not args.no_online,
-            allow_exe_fallback=not args.no_exe,
             dry_run=args.dry_run,
             auto_refresh=not args.no_refresh,
+            request_access=args.request_access,
         )
+        for appid in sorted(unknown):
+            # Unknown AppIDs must fail the command (including in --json mode)
+            # instead of turning it into a silent, successful no-op.
+            results.append(
+                CreateShortcutResult(
+                    game=SteamGame(
+                        appid=appid,
+                        name=f"AppID {appid}",
+                        install_dir="",
+                        library_path=service.steam_path or Path(),
+                    ),
+                    target_path=dest / f"AppID {appid}.url",
+                    success=False,
+                    source=IconSource.NONE,
+                    message="Not installed in any local Steam library.",
+                )
+            )
         created = sum(1 for r in results if r.success)
         failed = len(results) - created
         if args.json:
@@ -229,7 +261,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         for r in results:
             if r.success:
                 src = tr.t(f"source_{r.source.value}")
-                print(f"  [CREATED] {r.game.name} ({r.game.appid}) <- {src} -> {r.target_path}")
+                prefix = "[DRY-RUN]" if args.dry_run else "[CREATED]"
+                print(f"  {prefix} {r.game.name} ({r.game.appid}) <- {src} -> {r.target_path}")
             else:
                 print(f"  [FAILED] {r.game.name}: {r.message}")
         if snapshot:
@@ -278,7 +311,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "refresh":
         ok, msg = service.refresh_cache(deep=args.deep)
-        print(tr.t("deep_refresh_done") if (ok and args.deep) else (tr.t("cache_refreshed") if ok else msg))
+        success = "deep_refresh_done" if args.deep else "cache_refreshed"
+        print(tr.t(success if ok else msg))
         return 0 if ok else 1
 
     return 0

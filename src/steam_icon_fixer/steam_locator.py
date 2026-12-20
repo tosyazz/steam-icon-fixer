@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
+import string
 import sys
 from pathlib import Path
 
 from .models import SteamGame
+from .steam_names import library_titles
 from .vdf_parser import VDFParseError, get_ci, parse_vdf_file
 
 # Known Steam redistributables & runtime AppIDs (non-game tools)
@@ -30,15 +32,37 @@ _TOOL_NAME_MARKERS = (
     "proton ",
 )
 
-_COMMON_STEAM_PATHS = (
-    r"C:\Program Files (x86)\Steam",
-    r"C:\Program Files\Steam",
-    r"D:\Steam",
-    r"D:\Program Files (x86)\Steam",
-    r"D:\Program Files\Steam",
-    r"E:\Steam",
-    r"F:\Steam",
+_COMMON_STEAM_RELATIVE_PATHS = (
+    "Steam",
+    r"Program Files (x86)\Steam",
+    r"Program Files\Steam",
 )
+
+
+def _available_windows_drives() -> list[str]:
+    """Return mounted Windows drive roots (for example ``["C:", "D:"]``)."""
+    if sys.platform != "win32":
+        return []
+    try:
+        import ctypes
+
+        mask = ctypes.windll.kernel32.GetLogicalDrives()
+    except Exception:
+        mask = 0
+    drives = [f"{letter}:" for letter in string.ascii_uppercase if mask & (1 << (ord(letter) - 65))]
+    system_drive = os.environ.get("SystemDrive", "C:").rstrip("\\/").upper()
+    if system_drive and system_drive not in drives:
+        drives.insert(0, system_drive)
+    return sorted(drives, key=lambda drive: drive != system_drive)
+
+
+def _common_steam_paths() -> list[Path]:
+    """Typical Steam install folders on every available drive, system drive first."""
+    return [
+        Path(f"{drive}\\") / relative
+        for drive in _available_windows_drives()
+        for relative in _COMMON_STEAM_RELATIVE_PATHS
+    ]
 
 
 def _query_windows_registry_steam_paths() -> list[Path]:
@@ -83,11 +107,14 @@ def is_valid_steam_dir(path: Path) -> bool:
 
 
 def find_steam_path(override: Path | str | None = None) -> Path | None:
-    """Locate the Steam installation directory."""
+    """Locate the Steam installation directory.
+
+    An explicit override is validated strictly: a wrong or missing folder must
+    not silently fall back to a different Steam installation on this machine.
+    """
     if override is not None:
         p = Path(override).expanduser()
-        if p.exists():
-            return p
+        return p if is_valid_steam_dir(p) else None
 
     env_override = os.environ.get("STEAM_PATH")
     if env_override:
@@ -99,8 +126,7 @@ def find_steam_path(override: Path | str | None = None) -> Path | None:
         if is_valid_steam_dir(candidate):
             return candidate
 
-    for raw in _COMMON_STEAM_PATHS:
-        candidate = Path(raw)
+    for candidate in _common_steam_paths():
         if is_valid_steam_dir(candidate):
             return candidate
 
@@ -195,7 +221,12 @@ def discover_installed_games(
             except ValueError:
                 state_flags = 0
 
-            if not appid or not name:
+            # StateUninstalled (1) / StateUninstalling (1024) manifests may linger
+            # after a game was removed; they are not installed games.
+            if state_flags & 0x1 or state_flags & 0x400:
+                continue
+
+            if not appid.isascii() or not appid.isdigit() or not name:
                 continue
 
             is_tool = _is_likely_tool(appid, name)
@@ -211,4 +242,10 @@ def discover_installed_games(
                 is_tool=is_tool,
             )
 
+    if steam_path and games:
+        for appid, title in library_titles(steam_path, set(games)).items():
+            game = games[appid]
+            if game.name != title:
+                game.manifest_name = game.name
+                game.name = title
     return games

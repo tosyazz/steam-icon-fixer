@@ -36,6 +36,7 @@ from .gui_widgets import (
     HOVER,
     MUTED,
     PRIMARY,
+    PRIMARY_HOVER,
     R_CTRL,
     SCROLL,
     SCROLL_HOVER,
@@ -63,6 +64,14 @@ from .steam_locator import is_valid_steam_dir
 from .windows_shell import open_folder_in_explorer
 
 PAGE_SIZE = 16
+DEFAULT_THEME = "system"
+
+
+def _apply_theme(mode: str) -> None:
+    ctk.set_appearance_mode(mode)
+    if mode == "system":
+        # Switching back from a manual theme normally waits for the next polling tick.
+        ctk.AppearanceModeTracker.init_appearance_mode()
 
 
 class Page:
@@ -145,7 +154,9 @@ class SteamIconFixerApp:
         self.root = root
         self.tr = Translator(lang)
         self.t = self.tr.t
-        self.theme = theme or "light"
+        self.theme = theme or DEFAULT_THEME
+        _apply_theme(self.theme)
+        self.settings_summary = tk.StringVar(root)
         self.page = "repair"
         self.notice = ""
         self.history = deque(maxlen=500)
@@ -176,8 +187,8 @@ class SteamIconFixerApp:
         self.query = ""
         self.snapshots: list[BackupSnapshot] = []
         self.options = {
-            key: tk.BooleanVar(root, value=key in ("online", "exe", "auto_refresh"))
-            for key in ("recursive", "online", "exe", "auto_refresh", "force", "tools", "animations")
+            key: tk.BooleanVar(root, value=key in ("online", "auto_refresh"))
+            for key in ("recursive", "online", "auto_refresh", "force", "tools", "animations")
         }
         # Animations off by default for instant crisp Win11 tool responsiveness
         self.motion.enabled = self.options["animations"].get()
@@ -381,9 +392,9 @@ class SteamIconFixerApp:
 
     def _set_theme(self, mode: str) -> None:
         self.theme = mode
-        ctk.set_appearance_mode(mode)
+        _apply_theme(mode)
         self.btn_theme.configure(text=self._theme_btn_text())
-        self.root.after_idle(self.feedback.relayout)
+        self._update_settings_summary()
 
     def _toggle_language(self) -> None:
         self.set_language("English" if self.tr.lang == "zh" else "简体中文")
@@ -492,7 +503,8 @@ class SteamIconFixerApp:
         for widget in parent.winfo_children():
             if isinstance(
                 widget,
-                (ctk.CTkButton, ctk.CTkCheckBox, ctk.CTkSwitch, ctk.CTkSegmentedButton, ctk.CTkEntry),
+                (ctk.CTkButton, ctk.CTkCheckBox, ctk.CTkSwitch, ctk.CTkSegmentedButton,
+                 ctk.CTkEntry, ctk.CTkRadioButton),
             ):
                 if isinstance(widget, ctk.CTkSegmentedButton) or widget.cget("state") != "disabled":
                     self.locked.append(widget)
@@ -946,6 +958,10 @@ class SteamIconFixerApp:
 
         search.bind("<KeyRelease>", on_key)
 
+        label(self.top, t("icon_source_help"), 12, MUTED, wraplength=700, justify="left").pack(
+            anchor="w", padx=18, pady=(0, 8)
+        )
+
         # Crisp column header strip
         hdr = panel(self.top, SUB_CARD, height=28)
         hdr.pack(fill="x", padx=14, pady=(0, 2))
@@ -1055,7 +1071,6 @@ class SteamIconFixerApp:
     def policy(self):
         return {
             "allow_online": self.options["online"].get(),
-            "allow_exe_fallback": self.options["exe"].get(),
             "auto_refresh": self.options["auto_refresh"].get(),
             "progress_cb": self._progress,
         }
@@ -1071,7 +1086,7 @@ class SteamIconFixerApp:
     def batch_done(self, data):
         results, snapshot = data
         repair = self.page == "repair"
-        completed = failed = blank = 0
+        completed = failed = 0
         for r in results:
             item = r.shortcut if repair else r.game
             if not r.success:
@@ -1081,18 +1096,18 @@ class SteamIconFixerApp:
                 completed += 1
                 if repair:
                     self.repaired[item.path] = r.source
-                elif not r.icon_file:
-                    blank += 1
-                self._log(f"{item.name} ({item.appid}) · " + self.t(f"source_{r.source.value}"))
+                detail = self.t(f"source_{r.source.value}")
+                self._log(f"{item.name} ({item.appid}) · {detail}")
         parts = [self.t("fixed" if repair else "created", n=completed)]
-        if blank:
-            parts.append(self.t("no_icon", n=blank))
         if failed:
             parts.append(self.t("failed", n=failed))
+            if not repair and any(r.access_denied for r in results):
+                parts.append(self.t("shortcut_denied"))
+
         if snapshot:
             self._log(self.t("backup_created", backup_id=snapshot.backup_id, count=len(snapshot.items)))
             parts.append(self.t("saved"))
-        self._notify("  ·  ".join(parts), bool(failed or blank))
+        self._notify("  ·  ".join(parts), bool(failed))
         self._invalidate("repair", "create", "backups")
         if repair:
             self.issues_only = False
@@ -1205,6 +1220,9 @@ class SteamIconFixerApp:
         tools_chk.pack(side="right")
         self.game_count = label(info, "", 12, MUTED)
         self.game_count.pack(side="left")
+        label(top, t("icon_source_help"), 12, MUTED, wraplength=700, justify="left").pack(
+            anchor="w", padx=18, pady=(0, 8)
+        )
         divider(top, padx=14)
         yield True
 
@@ -1257,7 +1275,10 @@ class SteamIconFixerApp:
     def game_rows(self, index=0):
         self.view.stop_batch()
         query = self.query.strip().casefold()
-        self.filtered = [g for g in self.games if query in g.name.casefold() or query in g.appid]
+        self.filtered = [
+            g for g in self.games
+            if query in g.name.casefold() or query in g.manifest_name.casefold() or query in g.appid
+        ]
         empty = "no_match" if self.games else ("all_added" if self.total else "no_games")
         pages = max(1, (len(self.filtered) + PAGE_SIZE - 1) // PAGE_SIZE)
         self.game_index = min(max(index, 0), pages - 1)
@@ -1377,7 +1398,10 @@ class SteamIconFixerApp:
     def create_selected(self):
         games = [g for g in self.games if g.appid in self.selected]
         if games:
-            work = partial(self.service.create_missing_shortcuts, games, self.destination, **self.policy())
+            work = partial(
+                self.service.create_missing_shortcuts, games, self.destination,
+                request_access=sys.platform == "win32", **self.policy(),
+            )
             self._run(self.t("create"), work, self.batch_done, writing=True)
 
     # ------------------------------------------------------------------ View 3: Restore Points
@@ -1471,27 +1495,28 @@ class SteamIconFixerApp:
         )
 
     # ------------------------------------------------------------------ View 4: Settings
+    def _update_settings_summary(self):
+        language = "简体中文" if self.tr.lang == "zh" else "English"
+        self.settings_summary.set(f"{self._theme_btn_text()}  ·  {self.t('language')}: {language}")
+
     def _build_settings(self):
         view = self.views["settings"]
         view.rendered = True
         clear(view.footer)
         view.set_footer_visible(True)
-        label(
-            view.footer,
-            f"{self.t('appearance')}: {self.t(self.theme)}  ·  {self.t('language')}: {'简体中文' if self.tr.lang == 'zh' else 'English'}",
-            12,
-            MUTED,
-        ).pack(side="left", padx=14, pady=11)
+        self._update_settings_summary()
+        label(view.footer, "", 12, MUTED, textvariable=self.settings_summary).pack(side="left", padx=14, pady=11)
         button(view.footer, self.t("reset_settings"), self._reset_all_settings, width=116, height=28).pack(
             side="right", padx=14, pady=8
         )
         self._prepare(view, self._settings_sections(view.rows))
 
     def _reset_all_settings(self) -> None:
+        self._set_theme(DEFAULT_THEME)
         for key in ("recursive", "force", "tools", "animations"):
             self.options[key].set(False)
             self.option_changed(key)
-        for key in ("online", "exe", "auto_refresh"):
+        for key in ("online", "auto_refresh"):
             self.options[key].set(True)
             self.option_changed(key)
         self.change_folders(self.defaults)
@@ -1568,9 +1593,11 @@ class SteamIconFixerApp:
 
         # Group 2: Repair Strategy
         policy = section("section_repair")
-        switch_row(policy, "online", "online_desc", first=True)
+        label(policy, t("icon_source_help"), 12, MUTED, wraplength=440, justify="left").pack(
+            anchor="w", padx=14, pady=(10, 6)
+        )
         yield True
-        switch_row(policy, "exe", "exe_desc")
+        switch_row(policy, "online", "online_desc", first=True)
         yield True
         switch_row(policy, "auto_refresh", "auto_refresh_desc")
         yield True
@@ -1729,7 +1756,7 @@ class SteamIconFixerApp:
         def ready(result):
             ok, msg = result
             success = "deep_refresh_done" if deep else "cache_refreshed"
-            self._notify(self.t(success) if ok else msg, not ok)
+            self._notify(self.t(success if ok else msg), not ok)
 
         work = partial(self.service.refresh_cache, deep=deep)
         if deep:
@@ -1747,7 +1774,7 @@ class SteamIconFixerApp:
             if self.feedback.token is token:
                 ready(result)
             else:
-                msg = self.t("cache_refreshed") if result[0] else result[1]
+                msg = self.t("cache_refreshed" if result[0] else result[1])
                 self._log(msg)
                 self._push_recent(msg)
 
@@ -1761,8 +1788,7 @@ def launch_gui(
     backup_root: Path | None = None,
 ) -> int:
     """Launch the Win11 desktop tool GUI with CustomTkinter per-monitor DPI scaling."""
-    ctk.set_appearance_mode("light")
     root = ctk.CTk()
-    SteamIconFixerApp(root, lang=lang, steam_path=steam_path, backup_root=backup_root, theme="light")
+    SteamIconFixerApp(root, lang=lang, steam_path=steam_path, backup_root=backup_root)
     root.mainloop()
     return 0

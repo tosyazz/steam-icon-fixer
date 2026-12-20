@@ -21,22 +21,22 @@ Steam creates Windows Internet Shortcut (`.url`) files pointing to local `.ico` 
 - Cleaning caches or Steam failing to finish downloading icon files (leaving 0-byte or missing `.ico` files)
 - OneDrive Desktop redirection or stale Windows Explorer icon cache (`iconcache_*.db`)
 
-**SteamIconFixer** automatically diagnoses broken Steam `.url` shortcuts, restores valid multi-resolution `.ico` icons through a 4-tier fallback pipeline, refreshes Windows' icon cache without rebooting, and lets you batch-generate missing desktop shortcuts for installed Steam games — with automatic backups before every change.
+**SteamIconFixer** automatically diagnoses broken Steam `.url` shortcuts, repairs and creates them with the same official Steam desktop icon that Steam's own **Manage → Add desktop shortcut** uses (the original `clienticon` ICO), refreshes Windows' icon cache without rebooting, and lets you batch-generate missing desktop shortcuts for installed Steam games — with automatic backup snapshots and one-click rollback for every change.
 
 ---
 
 ## Key Features
 
-- **4-Tier Icon Resolution Pipeline**
-  1. **Local Steam Cache**: Finds matching valid `.ico` in `<Steam>\steam\games\`.
-  2. **Local `appcache\librarycache`**: Supports both classic flat (`<appid>_icon.jpg`) and modern nested (`librarycache\<appid>\*`) Steam layouts, converting to crisp multi-resolution `.ico` (16–256px).
-  3. **Steam Official CDN Fallback** *(optional)*: Downloads official `.ico`/`.jpg` icons from Steam CDN or Steam Community app hub (no API key required).
-  4. **Pure-Python `.exe` PE Icon Extraction** *(optional)*: Locates the installed game's main executable across all Steam libraries (`libraryfolders.vdf`) and losslessly extracts its embedded `RT_GROUP_ICON` / `RT_ICON` resource.
+- **One Official Icon for Every Shortcut**
+  1. **Same icon as Steam's own button**: every repaired and newly created shortcut points at the original Steam `.ico` named by `clienticon` in AppInfo. There is no other icon style: library thumbnails, store/community artwork and `.exe` icons are never substituted.
+  2. **Local original first**: finds `<Steam>\steam\games\<sha1>.ico` and accepts it only after ICO format and SHA-1 verification.
+  3. **Official download only** *(optional)*: when the local copy is missing, the same original ICO is fetched from Steam's official CDN by its `clienticon` hash and verified before it is saved.
+  4. **Fails honestly otherwise**: if the official ICO is unavailable (offline with no local copy), the operation reports a failure and leaves shortcuts unchanged rather than writing a different icon. Start Steam once or allow the official download and retry.
 - **Batch Generate Missing Shortcuts**: Lists all installed Steam games across every drive that don't have a Desktop shortcut yet and creates them with verified icons in one click.
 - **No-Reboot Windows Icon Cache Refresh**: Triggers `SHChangeNotify` + `ie4uinit.exe -show` automatically, plus an opt-in **Deep Cache Rebuild** (`iconcache_*.db` reset + Explorer restart) for stubborn caches.
 - **OneDrive-Aware & Custom Folders**: Uses Windows Known Folder API (`SHGetKnownFolderPath`) so OneDrive-redirected Desktops work out of the box, plus Public Desktop, Start Menu, and custom folders.
-- **Automatic Backups & One-Click Rollback**: Snapshots every modified/created `.url` file before touching disk (`%LOCALAPPDATA%\SteamIconFixer\backups`).
-- **Bilingual GUI + Full CLI**: Clean CustomTkinter desktop app with real icon previews, responsive regular/compact layouts, instant Chinese/English switching, and System/Light/Dark themes. The CLI supports `--dry-run` and `--json`.
+- **Automatic Backups & One-Click Rollback**: Every modified or created `.url` file is recorded in a snapshot under `%LOCALAPPDATA%\SteamIconFixer\backups` (or a portable `SteamIconFixer\backups` folder next to the program / in the current directory when that location is not writable; the manifest is written once the batch finishes).
+- **Bilingual GUI + Full CLI**: Clean CustomTkinter desktop app with real icon previews, responsive regular/compact layouts, and instant Chinese/English switching. The theme follows the system by default, with manual Light and Dark options. The CLI supports `--dry-run` and `--json`.
 
 ---
 
@@ -63,6 +63,20 @@ python -m steam_icon_fixer
 
 ---
 
+New shortcuts use the Steam library title in the client language, read offline from the local cache. If the cache is unavailable, the install manifest supplies the title. Existing shortcuts keep their names.
+
+The default scan scope is standard Windows locations only: the current user's Desktop, the Public Desktop, and the `Programs\Steam` folders in the user and all-users Start Menu. Other folders, including those managed by desktop organizers, can be added manually under **Settings → Scan folders**. Windows may ask for permission if shortcut creation in the GUI is denied.
+
+### Icon source (unified)
+
+Repairs and added shortcuts all use Steam's official desktop icon — exactly the one produced by Steam's **Manage → Add desktop shortcut** button. There is no alternative icon style to choose.
+
+- Uses the existing `<Steam>\steam\games\<sha1>.ico` when it passes ICO structure and SHA-1 validation.
+- When that file is missing and online downloads are enabled, the `.ico` named by the AppInfo `clienticon` hash is downloaded from Steam's official CDN, verified by SHA-1, and saved into `<Steam>\steam\games\`. If that folder is not writable it falls back in order to `%LOCALAPPDATA%\SteamIconFixer\icons`, then a portable `SteamIconFixer\icons` folder next to the program or in the current directory; only when none of them is writable does it report a failure and explain why.
+- Library-cache thumbnails (`appcache\librarycache`), store headers, community images and icons embedded in game `.exe` files are never used. If the official icon cannot be obtained (for example offline with no local copy), the repair or creation reports a failure and leaves the original shortcut untouched.
+
+To change a healthy shortcut, enable replacement of healthy icons in Settings and click Replace for that game.
+
 ## CLI Usage
 
 ```powershell
@@ -73,10 +87,13 @@ steam-icon-fixer scan --json
 # Preview repairs without writing any files
 steam-icon-fixer fix --dry-run
 
+# Create a shortcut for a specific game (also uses the official desktop ICO)
+steam-icon-fixer create --appids 730
+
 # Repair all broken Steam shortcuts (automatically creates backup + refreshes icon cache)
 steam-icon-fixer fix
 
-# Repair offline using only local Steam cache + game .exe extraction
+# Repair offline using only an existing local official ICO
 steam-icon-fixer fix --no-online
 
 # Scan custom folders recursively
@@ -87,6 +104,9 @@ steam-icon-fixer create
 
 # Batch-create missing Desktop shortcuts for all installed games
 steam-icon-fixer create --all
+
+# Allow a Windows permission prompt only if shortcut creation is denied
+steam-icon-fixer create --all --request-access
 
 # Create shortcuts for specific AppIDs
 steam-icon-fixer create --appids 730 1245620
@@ -112,7 +132,7 @@ python scripts/build_exe.py --console  # Builds dist/SteamIconFixer-CLI.exe (CLI
 
 If Windows restricts access to the temp or app data folders, append `--portable` to either build command. Launch the portable build from a trusted, writable folder. Temporary files are extracted in the working directory. Restore points default to `SteamIconFixer-data\backups` beside the EXE. Keep this folder when moving the app, or specify `--backup-dir` to override the location. Default and release builds retain the usual temp and backup locations.
 
-Pushing a version tag (e.g., `git tag v1.0.0 && git push origin v1.0.0`) automatically triggers GitHub Actions to run tests, package both executables with SHA256 checksums, and publish a GitHub Release.
+Pushing a version tag (e.g., `git tag v1.1.0 && git push origin v1.1.0`) automatically triggers GitHub Actions to run tests, package both executables with SHA256 checksums, and publish a GitHub Release.
 
 ---
 
@@ -132,12 +152,13 @@ flowchart LR
     A[Scan .url Shortcuts] --> B{Icon Valid?}
     B -- Yes --> C[Healthy]
     B -- No --> D[Backup Snapshot]
-    D --> E[Tier 1: steam/games/*.ico]
-    E -->|Miss| F[Tier 2: appcache/librarycache]
-    F -->|Miss| G[Tier 3: Steam CDN / Hub]
-    G -->|Miss| H[Tier 4: PE .exe Icon Extract]
-    E & F & G & H --> I[Write Multi-Size .ico & Update .url]
-    I --> J[Refresh Windows Icon Cache]
+    D --> E[Read clienticon from AppInfo]
+    E --> F{Local official ICO exists and verifies?}
+    F -- Yes --> H[Update .url with the original ICO]
+    F -- No --> G[Download the clienticon ICO from Steam CDN and verify SHA-1]
+    G -- Success --> H
+    G -- Failure --> I[Report failure and leave the shortcut unchanged]
+    H --> J[Refresh Windows Icon Cache]
 ```
 
 ---

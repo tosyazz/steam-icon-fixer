@@ -87,7 +87,13 @@ def get_start_menu_steam_dirs() -> list[Path]:
 
 
 def get_default_scan_dirs() -> list[Path]:
-    """Return deduplicated default scan directories (User Desktop, Public Desktop, Start Menu)."""
+    """Return deduplicated default scan directories (User Desktop, Public Desktop, Start Menu).
+
+    Only standard Windows locations are included so the public build works the
+    same for every Steam user.  Folders managed by third-party desktop
+    organizers are deliberately *not* part of this default; users who keep
+    shortcuts there can add them as custom scan folders.
+    """
     candidates: list[Path] = [get_user_desktop_dir()]
     public_desktop = get_public_desktop_dir()
     if public_desktop:
@@ -156,12 +162,15 @@ def refresh_icon_cache(*, deep: bool = False) -> tuple[bool, str]:
         return False, "Icon cache refresh is only supported on Windows."
 
     if not deep:
-        notify_shell_icon_change()
-        _run_hidden(["ie4uinit.exe", "-show"])
+        notified = notify_shell_icon_change()
+        updated = _run_hidden(["ie4uinit.exe", "-show"]) == 0
+        if not (notified or updated):
+            return False, "refresh_failed"
         return True, "Standard icon cache refresh triggered."
 
     # Deep rebuild: terminate Explorer, delete cache DBs, restart Explorer
-    _run_hidden(["taskkill", "/f", "/im", "explorer.exe"], timeout=10.0)
+    if _run_hidden(["taskkill", "/f", "/im", "explorer.exe"], timeout=10.0) != 0:
+        return False, "explorer_stop_failed"
     time.sleep(0.8)
 
     local_appdata = os.environ.get("LOCALAPPDATA")

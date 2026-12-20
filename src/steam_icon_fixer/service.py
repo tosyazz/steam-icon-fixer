@@ -15,8 +15,15 @@ from .models import (
     ShortcutEntry,
     SteamGame,
 )
+from .shell_copy import copy_shortcuts_with_consent
 from .steam_locator import discover_installed_games, find_steam_path
-from .url_shortcut import create_url_shortcut, scan_steam_shortcuts, update_url_shortcut_icon
+from .url_shortcut import (
+    ShortcutAccessDenied,
+    create_url_shortcut,
+    existing_steam_appids,
+    scan_steam_shortcuts,
+    update_url_shortcut_icon,
+)
 from .windows_shell import (
     get_default_scan_dirs,
     get_user_desktop_dir,
@@ -25,6 +32,28 @@ from .windows_shell import (
 )
 
 ProgressCallback = Callable[[int, int, str], None]
+
+
+def _icon_unavailable_message(resolver: IconResolver, *, creating: bool = False) -> str:
+    """Explain why Steam's original clienticon ICO could not be used."""
+    reason = resolver.last_error
+    if reason == "no_clienticon":
+        detail = "Steam AppInfo has no clienticon identifier for this game"
+    elif reason == "save_failed":
+        detail = "the verified ICO could not be saved to any writable folder"
+    elif reason == "download_failed":
+        detail = (
+            "downloading it from Steam failed or the SHA-1 did not match; "
+            "check the network or let Steam download the game once"
+        )
+    elif reason == "offline":
+        detail = "allow online download or start Steam once to cache it"
+    else:
+        detail = "allow online download or start Steam once to cache it"
+    message = f"Steam's official desktop icon (clienticon ICO) is unavailable: {detail}"
+    if creating:
+        message += "; shortcut not created"
+    return message
 
 
 class SteamIconFixerService:
@@ -74,18 +103,20 @@ class SteamIconFixerService:
         """Return (installed_games_without_shortcut_in_dest_dir, total_installed_count)."""
         target_dir = dest_dir or self.default_desktop_dir()
         games = self.list_installed_games(include_tools=include_tools)
-        existing_shortcuts = scan_steam_shortcuts([target_dir], recursive=False)
-        existing_appids = {entry.appid for entry in existing_shortcuts}
+        existing_appids = existing_steam_appids(target_dir)
         missing = [game for appid, game in games.items() if appid not in existing_appids]
         missing.sort(key=lambda g: g.name.lower())
         return missing, len(games)
 
-    def _make_resolver(self, *, allow_online: bool, allow_exe_fallback: bool) -> IconResolver:
+    def _make_resolver(
+        self, *, allow_online: bool, dry_run: bool, appids: set[str],
+    ) -> IconResolver:
         return IconResolver(
             self.steam_path,
             icon_output_dir=self.icon_output_dir,
+            appids=appids,
             allow_online=allow_online,
-            allow_exe_fallback=allow_exe_fallback,
+            dry_run=dry_run,
             fetcher=self._fetcher,
         )
 
@@ -94,17 +125,16 @@ class SteamIconFixerService:
         shortcuts: list[ShortcutEntry],
         *,
         allow_online: bool = True,
-        allow_exe_fallback: bool = True,
         force: bool = False,
         dry_run: bool = False,
         auto_refresh: bool = True,
         progress_cb: ProgressCallback | None = None,
     ) -> tuple[list[RepairResult], BackupSnapshot | None]:
         """Repair the provided Steam shortcuts, backing up originals before editing."""
-        games_map = self.list_installed_games(include_tools=True)
         resolver = self._make_resolver(
             allow_online=allow_online,
-            allow_exe_fallback=allow_exe_fallback,
+            dry_run=dry_run,
+            appids={e.appid for e in shortcuts if force or e.needs_fix},
         )
         session = None if dry_run else self.backup_manager.start_session(action="fix")
 
@@ -129,12 +159,13 @@ class SteamIconFixerService:
                 )
                 continue
 
-            game = games_map.get(entry.appid)
-            icon_path, icon_index, source = resolver.resolve(
-                entry.appid,
-                expected_hash=entry.expected_hash,
-                game=game,
-            )
+            try:
+                icon_path, icon_index, source = resolver.resolve(entry.appid)
+            except OSError as exc:
+                results.append(
+                    RepairResult(shortcut=entry, success=False, action="failed", message=str(exc))
+                )
+                continue
 
             if icon_path is None:
                 results.append(
@@ -143,7 +174,7 @@ class SteamIconFixerService:
                         success=False,
                         action="failed",
                         source=IconSource.NONE,
-                        message="No valid icon found across all sources",
+                        message=_icon_unavailable_message(resolver),
                     )
                 )
                 continue
@@ -176,7 +207,7 @@ class SteamIconFixerService:
                         message=f"Repaired via {source.value}",
                     )
                 )
-            except OSError as exc:
+            except (OSError, UnicodeError) as exc:
                 results.append(
                     RepairResult(
                         shortcut=entry,
@@ -201,52 +232,59 @@ class SteamIconFixerService:
         dest_dir: Path | None = None,
         *,
         allow_online: bool = True,
-        allow_exe_fallback: bool = True,
         dry_run: bool = False,
         auto_refresh: bool = True,
+        request_access: bool = False,
         progress_cb: ProgressCallback | None = None,
     ) -> tuple[list[CreateShortcutResult], BackupSnapshot | None]:
         """Batch-create Steam .url shortcuts with resolved icons."""
         target_dir = dest_dir or self.default_desktop_dir()
         resolver = self._make_resolver(
             allow_online=allow_online,
-            allow_exe_fallback=allow_exe_fallback,
+            dry_run=dry_run,
+            appids={g.appid for g in games},
         )
         session = None if dry_run else self.backup_manager.start_session(action="create")
 
         results: list[CreateShortcutResult] = []
         touched: list[Path] = []
         total = len(games)
+        planned: set[Path] = set()
+        denied: dict[Path, bytes] = {}
+        pending: dict[Path, CreateShortcutResult] = {}
 
         for idx, game in enumerate(games, start=1):
             if progress_cb:
                 progress_cb(idx, total, game.name)
 
-            icon_path, icon_index, source = resolver.resolve(game.appid, game=game)
-
-            if dry_run:
-                results.append(
-                    CreateShortcutResult(
-                        game=game,
-                        target_path=target_dir / f"{game.name}.url",
-                        success=True,
-                        source=source,
-                        icon_file=str(icon_path) if icon_path else None,
-                        message="Dry run",
-                    )
-                )
-                continue
-
+            source = IconSource.NONE
+            icon_path = None
             try:
+                icon_path, icon_index, source = resolver.resolve(game.appid)
+                if icon_path is None:
+                    results.append(
+                        CreateShortcutResult(
+                            game=game,
+                            target_path=target_dir / f"{game.name}.url",
+                            success=False,
+                            source=IconSource.NONE,
+                            message=_icon_unavailable_message(resolver, creating=True),
+                        )
+                    )
+                    continue
                 created_path = create_url_shortcut(
                     target_dir,
                     game,
                     icon_file=icon_path,
                     icon_index=icon_index,
+                    dry_run=dry_run,
+                    reserved=planned,
                 )
-                if session is not None:
+                if dry_run:
+                    planned.add(created_path)
+                elif session is not None:
                     session.record_created(created_path)
-                touched.append(created_path)
+                    touched.append(created_path)
                 results.append(
                     CreateShortcutResult(
                         game=game,
@@ -254,25 +292,42 @@ class SteamIconFixerService:
                         success=True,
                         source=source,
                         icon_file=str(icon_path) if icon_path else None,
-                        message=f"Created via {source.value}",
+                        message="Dry run" if dry_run else f"Created via {source.value}",
                     )
                 )
             except OSError as exc:
-                results.append(
-                    CreateShortcutResult(
-                        game=game,
-                        target_path=target_dir / f"{game.name}.url",
-                        success=False,
-                        source=source,
-                        message=str(exc),
-                    )
+                failed = CreateShortcutResult(
+                    game=game, target_path=target_dir / f"{game.name}.url",
+                    success=False, source=source, message=str(exc),
                 )
+                results.append(failed)
+                if isinstance(exc, ShortcutAccessDenied):
+                    failed.target_path = exc.target
+                    failed.access_denied = True
+                    if request_access and not dry_run:
+                        planned.add(exc.target)
+                        denied[exc.target] = exc.data
+                        failed.icon_file = str(icon_path) if icon_path else None
+                        pending[exc.target] = failed
+
+        if pending and session is not None:
+            try:
+                errors = copy_shortcuts_with_consent(denied)
+            except OSError as exc:
+                errors = {path: str(exc) for path in pending}
+            for path, result in pending.items():
+                if path in errors:
+                    result.message = f"{result.message} ({errors[path]})"
+                    continue
+                session.record_created(path)
+                touched.append(path)
+                result.success = True
+                result.access_denied = False
+                result.message = f"Created via {result.source.value}"
 
         snapshot = session.commit() if session is not None else None
-        if touched and not dry_run:
-            touch_shortcut_files(touched)
-            if auto_refresh:
-                refresh_icon_cache(deep=False)
+        if touched and auto_refresh:
+            refresh_icon_cache(deep=False)
 
         return results, snapshot
 

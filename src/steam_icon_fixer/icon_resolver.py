@@ -1,53 +1,91 @@
-"""Multi-level Steam icon resolver (local cache -> librarycache -> Steam CDN -> .exe extraction)."""
+"""Resolve Steam's official desktop clienticon ICO for shortcuts.
+
+Steam's own "Manage -> Add desktop shortcut" action points at
+``<Steam>/steam/games/<clienticon>.ico``, where ``clienticon`` is the SHA-1 named in
+the AppInfo cache.  Every shortcut this application repairs or creates uses that
+same original ICO.  When it is missing locally, the exact file may be downloaded
+from Steam's official CDN hosts and is accepted only if its SHA-1 matches.
+"""
 
 from __future__ import annotations
 
-import json
+import hashlib
 import os
 import re
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Callable
 
-from .icon_converter import convert_image_bytes_to_ico, convert_image_file_to_ico, is_valid_ico_bytes
-from .models import IconSource, SteamGame
-from .pe_icon import extract_ico_from_pe, find_game_executables
+from .app_dirs import default_data_dir, directory_is_writable, portable_data_dirs
+from .icon_converter import is_valid_ico_bytes
+from .models import IconSource
+from .steam_names import AppInfo, library_info
 
 _USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SteamIconFixer/1.0"
-_APPHUB_ICON_RE = re.compile(
-    r'class=["\']apphub_AppIcon["\'][^>]*>.*?<img[^>]+src=["\']([^"\']+)["\']',
-    re.IGNORECASE | re.DOTALL,
-)
-_CDN_ICON_HASH_RE = re.compile(
-    r"/steamcommunity/public/images/apps/(\d+)/([0-9a-fA-F]{40})\.(?:jpg|png|ico)",
-    re.IGNORECASE,
+_CDN_HOSTS = (
+    "cdn.cloudflare.steamstatic.com",
+    "media.steampowered.com",
+    "shared.fastly.steamstatic.com",
 )
 
 FetcherFn = Callable[[str, float], bytes | None]
+_MAX_ICON_DOWNLOAD_BYTES = 4 * 1024 * 1024
+
+
+def _is_official_icon_url(url: str) -> bool:
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return parts.scheme.lower() == "https" and (parts.hostname or "").lower() in _CDN_HOSTS
 
 
 def default_http_fetch(url: str, timeout: float = 8.0) -> bytes | None:
-    """Download raw bytes from a URL with a conservative timeout."""
-    req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+    """Download raw bytes from an official Steam CDN URL with conservative limits."""
+    import urllib.error
+    import urllib.request
+    from http.client import HTTPException
+
+    if not _is_official_icon_url(url):
+        return None
+
+    class _OfficialRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if not _is_official_icon_url(newurl):
+                raise urllib.error.URLError("redirect outside the official Steam CDN hosts")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+        opener = urllib.request.build_opener(_OfficialRedirectHandler())
+        with opener.open(req, timeout=timeout) as resp:
             if getattr(resp, "status", 200) != 200:
                 return None
-            return resp.read()
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            if not _is_official_icon_url(resp.geturl()):
+                return None
+            data = resp.read(_MAX_ICON_DOWNLOAD_BYTES + 1)
+            if len(data) > _MAX_ICON_DOWNLOAD_BYTES:
+                return None
+            return data
+    except (HTTPException, urllib.error.URLError, TimeoutError, OSError, ValueError):
         return None
 
 
 def _default_fallback_icon_dir() -> Path:
-    local_app_data = os.environ.get("LOCALAPPDATA")
-    if local_app_data:
-        return Path(local_app_data) / "SteamIconFixer" / "icons"
-    return Path.home() / ".steam_icon_fixer" / "icons"
+    return default_data_dir("icons")
+
+
+def _portable_icon_dirs() -> list[Path]:
+    """Fallback folders used when the Steam folder and %LOCALAPPDATA% are not writable."""
+    return portable_data_dirs("icons")
+
+
+_directory_is_writable = directory_is_writable
 
 
 class IconResolver:
-    """Resolves and saves valid .ico files for Steam games using a 4-tier fallback strategy."""
+    """Find or fetch the original desktop ICO registered by Steam's clienticon."""
 
     def __init__(
         self,
@@ -55,241 +93,169 @@ class IconResolver:
         *,
         icon_output_dir: Path | None = None,
         allow_online: bool = True,
-        allow_exe_fallback: bool = True,
+        dry_run: bool = False,
+        appids: set[str] | None = None,
         http_timeout: float = 8.0,
         fetcher: FetcherFn | None = None,
     ) -> None:
         self.steam_path = steam_path
+        self._info = library_info(steam_path, appids) if steam_path and appids else {}
+        self._indexed = set(appids or ())
+        self._originals: dict[str, tuple[Path | None, IconSource]] = {}
+        self._original_errors: dict[str, str | None] = {}
         self.icon_output_dir = icon_output_dir
         self.allow_online = allow_online
-        self.allow_exe_fallback = allow_exe_fallback
+        self.dry_run = dry_run
+        self._output_dir: Path | None = None
+        self._output_resolved = False
+        self._blocked_output_dirs: set[str] = set()
+        self.last_error: str | None = None
         self.http_timeout = http_timeout
         self._fetch: FetcherFn = fetcher or default_http_fetch
 
-    def _get_output_dir(self) -> Path:
-        if self.icon_output_dir is not None:
-            self.icon_output_dir.mkdir(parents=True, exist_ok=True)
-            return self.icon_output_dir
+    @staticmethod
+    def _unique_dirs(dirs: list[Path]) -> list[Path]:
+        unique: list[Path] = []
+        seen: set[str] = set()
+        for directory in dirs:
+            key = os.path.normcase(str(directory))
+            if key not in seen:
+                seen.add(key)
+                unique.append(directory)
+        return unique
 
+    def _lookup_dirs(self) -> list[Path]:
+        """Folders searched for an already available verified official ICO."""
+        dirs: list[Path] = []
         if self.steam_path is not None:
-            steam_games_dir = self.steam_path / "steam" / "games"
-            try:
-                steam_games_dir.mkdir(parents=True, exist_ok=True)
-                probe = steam_games_dir / ".steamiconfixer_write_test"
-                probe.write_bytes(b"")
-                probe.unlink(missing_ok=True)
-                return steam_games_dir
-            except OSError:
-                pass
-
-        fallback = _default_fallback_icon_dir()
-        fallback.mkdir(parents=True, exist_ok=True)
-        return fallback
-
-    def _target_ico_path(self, appid: str, icon_hash: str | None = None) -> Path:
-        out_dir = self._get_output_dir()
-        if icon_hash:
-            return out_dir / f"{icon_hash.lower()}.ico"
-        return out_dir / f"steamiconfixer_{appid}.ico"
-
-    def resolve(
-        self,
-        appid: str,
-        *,
-        expected_hash: str | None = None,
-        game: SteamGame | None = None,
-    ) -> tuple[Path | None, int, IconSource]:
-        """Resolve an icon for `appid`.
-
-        Returns (icon_path, icon_index, IconSource).
-        """
-        # Tier 1: Local Steam steam/games/<hash>.ico
-        hit = self._try_local_steam_games_cache(appid, expected_hash)
-        if hit is not None:
-            return hit, 0, IconSource.STEAM_GAMES_CACHE
-
-        # Tier 2: Local Steam appcache/librarycache
-        hit = self._try_local_library_cache(appid, expected_hash)
-        if hit is not None:
-            return hit, 0, IconSource.LIBRARY_CACHE
-
-        # Tier 3: Online Steam CDN / Community / Store API
-        if self.allow_online:
-            hit = self._try_steam_cdn(appid, expected_hash)
-            if hit is not None:
-                return hit, 0, IconSource.STEAM_CDN
-
-        # Tier 4: Extract from installed game executable (.exe)
-        if self.allow_exe_fallback and game is not None:
-            hit, source = self._try_game_exe(appid, game)
-            if hit is not None:
-                return hit, 0, source
-
-        return None, 0, IconSource.NONE
-
-    def _try_local_steam_games_cache(self, appid: str, expected_hash: str | None) -> Path | None:
-        candidates: list[Path] = []
-        if self.steam_path is not None:
-            games_dir = self.steam_path / "steam" / "games"
-            if expected_hash:
-                candidates.append(games_dir / f"{expected_hash}.ico")
-            candidates.append(games_dir / f"steamiconfixer_{appid}.ico")
-
+            dirs.append(self.steam_path / "steam" / "games")
         if self.icon_output_dir is not None:
-            if expected_hash:
-                candidates.append(self.icon_output_dir / f"{expected_hash}.ico")
-            candidates.append(self.icon_output_dir / f"steamiconfixer_{appid}.ico")
+            dirs.append(Path(self.icon_output_dir))
+        else:
+            dirs.append(_default_fallback_icon_dir())
+            dirs.extend(_portable_icon_dirs())
+        return self._unique_dirs(dirs)
 
+    def _candidate_output_dirs(self) -> list[Path]:
+        """Folders tried, in order, when a freshly downloaded ICO has to be saved."""
+        if self.icon_output_dir is not None:
+            return [Path(self.icon_output_dir)]
+        dirs: list[Path] = []
+        if self.steam_path is not None:
+            dirs.append(self.steam_path / "steam" / "games")
+        dirs.append(_default_fallback_icon_dir())
+        dirs.extend(_portable_icon_dirs())
+        return self._unique_dirs(dirs)
+
+    def _get_output_dir(self) -> Path | None:
+        """Pick (and probe) the first folder that may actually store the ICO."""
+        if self._output_resolved:
+            return self._output_dir
+        candidates = self._candidate_output_dirs()
+        self._output_resolved = True
+        if self.dry_run:
+            # Dry runs plan the first choice but must not create any folder.
+            self._output_dir = next(
+                (d for d in candidates if os.path.normcase(str(d)) not in self._blocked_output_dirs),
+                None,
+            )
+            return self._output_dir
         for candidate in candidates:
-            if candidate.is_file():
+            if os.path.normcase(str(candidate)) in self._blocked_output_dirs:
+                continue
+            try:
+                candidate.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                continue
+            if _directory_is_writable(candidate):
+                self._output_dir = candidate
+                break
+        return self._output_dir
+
+    def _client_icon(self, appid: str, digest: str) -> tuple[Path | None, IconSource]:
+        """Find or fetch the exact ICO. Preserve existing files, including modified Steam icons."""
+        if digest in self._originals:
+            # Restore the reason recorded with a cached failure so every shortcut
+            # sharing this digest (or appid) gets the same explanation.
+            self.last_error = self._original_errors.get(digest)
+            return self._originals[digest]
+        names = (f"{digest}.ico", f"steamiconfixer_original_{digest}.ico")
+        for folder in self._lookup_dirs():
+            for name in names:
+                path = folder / name
                 try:
-                    if is_valid_ico_bytes(candidate.read_bytes()):
-                        return candidate
+                    if not path.is_file():
+                        continue
+                    data = path.read_bytes()
                 except OSError:
                     continue
-        return None
+                if self._verified_ico(data, digest):
+                    self.last_error = None
+                    return self._remember(digest, (path, IconSource.STEAM_GAMES_CACHE))
 
-    def _try_local_library_cache(self, appid: str, expected_hash: str | None) -> Path | None:
-        if self.steam_path is None:
-            return None
-        lib_cache = self.steam_path / "appcache" / "librarycache"
-        if not lib_cache.is_dir():
-            return None
+        if not self.allow_online:
+            self.last_error = "offline"
+            return self._remember(digest, (None, IconSource.NONE))
 
-        candidates: list[Path] = []
-
-        # Classic flat layout: <appid>_icon.jpg / .png / .ico
-        for ext in (".ico", ".png", ".jpg", ".jpeg", ".webp"):
-            p = lib_cache / f"{appid}_icon{ext}"
-            if p.is_file():
-                candidates.append(p)
-
-        # Modern nested layout (Steam 2024+): librarycache/<appid>/*
-        nested_dir = lib_cache / appid
-        if nested_dir.is_dir():
-            nested_files = [f for f in sorted(nested_dir.iterdir()) if f.is_file()]
-            # 1) Exact expected hash match
-            if expected_hash:
-                for f in nested_files:
-                    if f.stem.lower() == expected_hash.lower():
-                        candidates.append(f)
-            # 2) Filenames containing "icon"
-            for f in nested_files:
-                if "icon" in f.stem.lower() and f.suffix.lower() in (".ico", ".png", ".jpg", ".jpeg", ".webp"):
-                    candidates.append(f)
-            # 3) 40-char SHA1 hashed small/square icon images (excluding portrait covers)
-            for f in nested_files:
-                if (
-                    re.fullmatch(r"[0-9a-fA-F]{40}", f.stem)
-                    and f.suffix.lower() in (".ico", ".png", ".jpg", ".jpeg")
-                    and self._is_square_image(f)
-                ):
-                    candidates.append(f)
-            # 4) Fallback to header.jpg if nothing square exists
-            for name in ("header.jpg", "header.png"):
-                p = nested_dir / name
-                if p.is_file():
-                    candidates.append(p)
-
-        # Legacy flat header fallback
-        for ext in (".jpg", ".png"):
-            p = lib_cache / f"{appid}_header{ext}"
-            if p.is_file():
-                candidates.append(p)
-
-        seen: set[Path] = set()
-        for src in candidates:
-            if src in seen:
+        self.last_error = "download_failed"
+        for host in _CDN_HOSTS:
+            url = f"https://{host}/steamcommunity/public/images/apps/{appid}/{digest}.ico"
+            try:
+                data = self._fetch(url, self.http_timeout)
+            except OSError:
                 continue
-            seen.add(src)
-            out_path = self._target_ico_path(appid, expected_hash)
-            if convert_image_file_to_ico(src, out_path):
-                return out_path
-        return None
+            if not data or not self._verified_ico(data, digest):
+                continue
+            folder = self._get_output_dir()
+            if folder is None:
+                self.last_error = "save_failed"
+                continue
+            path = folder / names[0]
+            if path.exists():
+                path = folder / names[1]
+            if self.dry_run:
+                self.last_error = None
+                return self._remember(digest, (path, IconSource.STEAM_CDN))
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                with path.open("xb") as stream:
+                    stream.write(data)
+            except OSError:
+                # Try the next writable folder (or host); the verified bytes are still valid.
+                self.last_error = "save_failed"
+                self._blocked_output_dirs.add(os.path.normcase(str(folder)))
+                self._output_dir = None
+                self._output_resolved = False
+                continue
+            self.last_error = None
+            return self._remember(digest, (path, IconSource.STEAM_CDN))
+        return self._remember(digest, (None, IconSource.NONE))
+
+    def _remember(
+        self, digest: str, result: tuple[Path | None, IconSource],
+    ) -> tuple[Path | None, IconSource]:
+        self._originals[digest] = result
+        self._original_errors[digest] = self.last_error
+        return result
 
     @staticmethod
-    def _is_square_image(path: Path) -> bool:
-        try:
-            from PIL import Image
+    def _verified_ico(data: bytes, digest: str) -> bool:
+        return is_valid_ico_bytes(data) and hashlib.sha1(data, usedforsecurity=False).hexdigest() == digest
 
-            with Image.open(path) as img:
-                w, h = img.size
-                return w > 0 and h > 0 and abs(w - h) <= max(2, int(max(w, h) * 0.1))
-        except Exception:
-            return False
+    def resolve(self, appid: str) -> tuple[Path | None, int, IconSource]:
+        """Resolve Steam's original desktop ICO for `appid`.
 
-    def _try_download_hash(self, appid: str, icon_hash: str) -> Path | None:
-        hosts = (
-            "https://shared.fastly.steamstatic.com",
-            "https://cdn.cloudflare.steamstatic.com",
-            "https://media.steampowered.com",
-        )
-        out_path = self._target_ico_path(appid, icon_hash)
-        for ext in ("ico", "jpg", "png"):
-            for host in hosts:
-                url = f"{host}/steamcommunity/public/images/apps/{appid}/{icon_hash}.{ext}"
-                data = self._fetch(url, self.http_timeout)
-                if data and convert_image_bytes_to_ico(data, out_path):
-                    return out_path
-        return None
-
-    def _try_steam_cdn(self, appid: str, expected_hash: str | None) -> Path | None:
-        # Step 3a: Known hash direct download
-        if expected_hash:
-            hit = self._try_download_hash(appid, expected_hash)
-            if hit is not None:
-                return hit
-
-        # Step 3b: Discover official square icon hash from Steam Community app hub
-        hub_bytes = self._fetch(f"https://steamcommunity.com/app/{appid}", self.http_timeout)
-        if hub_bytes:
-            html = hub_bytes.decode("utf-8", errors="ignore")
-            match = _APPHUB_ICON_RE.search(html)
-            if match:
-                img_url = match.group(1)
-                hash_match = _CDN_ICON_HASH_RE.search(img_url)
-                if hash_match:
-                    discovered_hash = hash_match.group(2).lower()
-                    hit = self._try_download_hash(appid, discovered_hash)
-                    if hit is not None:
-                        return hit
-                data = self._fetch(img_url, self.http_timeout)
-                if data:
-                    out_path = self._target_ico_path(appid, expected_hash)
-                    if convert_image_bytes_to_ico(data, out_path):
-                        return out_path
-
-        # Step 3c: Fallback to Steam Store API header_image
-        api_bytes = self._fetch(
-            f"https://store.steampowered.com/api/appdetails?appids={appid}",
-            self.http_timeout,
-        )
-        if api_bytes:
-            try:
-                payload = json.loads(api_bytes.decode("utf-8", errors="ignore"))
-                app_entry = payload.get(str(appid), {})
-                if app_entry.get("success") and isinstance(app_entry.get("data"), dict):
-                    header_url = app_entry["data"].get("header_image")
-                    if isinstance(header_url, str) and header_url.startswith("http"):
-                        img_data = self._fetch(header_url, self.http_timeout)
-                        if img_data:
-                            out_path = self._target_ico_path(appid, expected_hash)
-                            if convert_image_bytes_to_ico(img_data, out_path):
-                                return out_path
-            except (json.JSONDecodeError, AttributeError, TypeError):
-                pass
-
-        return None
-
-    def _try_game_exe(self, appid: str, game: SteamGame) -> tuple[Path | None, IconSource]:
-        candidates = find_game_executables(game.game_dir, game.name)
-        if not candidates:
-            return None, IconSource.NONE
-
-        out_path = self._target_ico_path(appid, None)
-        for exe_path in candidates[:5]:
-            if extract_ico_from_pe(exe_path, out_path):
-                return out_path, IconSource.GAME_EXE_EXTRACTED
-
-        # If PE resource parsing couldn't extract (e.g., packed exe), Windows can still read the exe directly
-        return candidates[0], IconSource.GAME_EXE_DIRECT
+        Returns (icon_path, icon_index, IconSource); icon_path is None when the
+        AppInfo clienticon identifier or the matching ICO file is unavailable.
+        """
+        self.last_error = None
+        if self.steam_path and appid not in self._indexed:
+            self._info.update(library_info(self.steam_path, {appid}))
+            self._indexed.add(appid)
+        info = self._info.get(appid, AppInfo())
+        digest = (info.clienticon or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{40}", digest):
+            self.last_error = "no_clienticon"
+            return None, 0, IconSource.NONE
+        path, source = self._client_icon(appid, digest)
+        return path, 0, source

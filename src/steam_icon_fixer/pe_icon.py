@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import mmap
+import os
 import re
 import struct
 from pathlib import Path
@@ -48,7 +50,7 @@ _EXCLUDED_EXE_PATTERNS = (
 class _PEParser:
     """Minimal read-only PE32 / PE32+ resource section parser."""
 
-    def __init__(self, data: bytes) -> None:
+    def __init__(self, data: bytes | mmap.mmap) -> None:
         self.data = data
         self.sections: list[tuple[int, int, int, int]] = []  # (vaddr, vsize, raw_ptr, raw_size)
         self.res_rva = 0
@@ -75,7 +77,7 @@ class _PEParser:
         if magic == 0x10B:  # PE32
             dd_offset = opt + 96
             num_dd = struct.unpack_from("<I", data, opt + 92)[0]
-        elif magic == 0x20B:  # PE32+
+        elif magic == 0x20B and size_opt >= 112:  # PE32+
             dd_offset = opt + 112
             num_dd = struct.unpack_from("<I", data, opt + 108)[0]
         else:
@@ -176,7 +178,7 @@ class _PEParser:
             if len(group_blob) < 6:
                 continue
             reserved, res_type, count = struct.unpack_from("<HHH", group_blob, 0)
-            if reserved != 0 or res_type != 1 or count == 0:
+            if reserved != 0 or res_type != 1 or not 1 <= count <= 256:
                 continue
 
             entries: list[tuple[int, int, int, int, int, int, bytes]] = []
@@ -226,20 +228,21 @@ class _PEParser:
 def extract_ico_bytes_from_pe(pe_path: Path) -> bytes | None:
     """Extract the highest-quality multi-resolution .ico bytes from a Windows .exe/.dll."""
     try:
-        data = pe_path.read_bytes()
-    except OSError:
+        # Touch only headers and icon resource pages, even for multi-GB game binaries.
+        with pe_path.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return _PEParser(data).extract_best_ico()
+    except (OSError, ValueError, OverflowError):
         return None
-    parser = _PEParser(data)
-    return parser.extract_best_ico()
 
 
-def extract_ico_from_pe(pe_path: Path, output_path: Path) -> bool:
+def extract_ico_from_pe(pe_path: Path, output_path: Path | None) -> bool:
     """Extract icon from a PE executable and write it to output_path."""
     ico_bytes = extract_ico_bytes_from_pe(pe_path)
     if not ico_bytes:
         return False
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_bytes(ico_bytes)
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(ico_bytes)
     return True
 
 
@@ -259,18 +262,27 @@ def find_game_executables(game_dir: Path, game_name: str = "", max_depth: int = 
         if depth > max_depth:
             return
         try:
-            items = list(current.iterdir())
+            with os.scandir(current) as entries:
+                items = list(entries)
         except OSError:
             return
 
         for entry in items:
-            if entry.is_dir():
-                lower_dir = entry.name.lower()
-                if lower_dir in ("_commonredist", "redist", "directx", "vcredist", "__pycache__"):
+            try:
+                directory = entry.is_dir(follow_symlinks=False)
+                if not directory and not (entry.name.lower().endswith(".exe") and entry.is_file()):
                     continue
-                walk(entry, depth + 1)
-            elif entry.is_file() and entry.suffix.lower() == ".exe":
-                stem = entry.stem.lower()
+            except OSError:
+                continue
+            if directory:
+                if depth == max_depth or entry.name.lower() in (
+                    "_commonredist", "redist", "directx", "vcredist", "__pycache__"
+                ):
+                    continue
+                walk(Path(entry.path), depth + 1)
+            else:
+                path = Path(entry.path)
+                stem = path.stem.lower()
                 if any(pat in stem for pat in _EXCLUDED_EXE_PATTERNS):
                     continue
 
@@ -296,7 +308,7 @@ def find_game_executables(game_dir: Path, game_name: str = "", max_depth: int = 
                 except OSError:
                     pass
 
-                scored.append((score, entry))
+                scored.append((score, path))
 
     walk(game_dir, 0)
     scored.sort(key=lambda item: item[0], reverse=True)

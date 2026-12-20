@@ -3,6 +3,7 @@
 import threading
 import time
 import tkinter as tk
+from pathlib import Path
 from string import Formatter
 from unittest.mock import Mock
 
@@ -47,6 +48,8 @@ def test_desktop_workflow(tmp_path, monkeypatch):
         return scan(*args, **kwargs)
 
     monkeypatch.setattr(SteamIconFixerService, "scan_shortcuts", check_thread)
+    system_mode = Mock(return_value=0)
+    monkeypatch.setattr(ctk.AppearanceModeTracker, "detect_appearance_mode", system_mode)
     ctk.set_appearance_mode("dark")
     try:
         root = ctk.CTk()
@@ -71,11 +74,19 @@ def test_desktop_workflow(tmp_path, monkeypatch):
 
     try:
         app = SteamIconFixerApp(root, lang="zh", steam_path=steam, backup_root=backups)
+        assert app.theme == "system" and ctk.get_appearance_mode() == "Light"
+        assert app.t("system") in app.btn_theme.cget("text")
         assert not app.options["animations"].get() and not app.motion.enabled
         app.options["online"].set(False)
         app.options["auto_refresh"].set(False)
         wait()
         assert app.scanned and app.entries[0].needs_fix
+
+        # The icon source is no longer a choice: every shortcut uses Steam's
+        # official desktop clienticon ICO.
+        assert "icon_source" not in app.policy()
+        assert not any(isinstance(w, ctk.CTkRadioButton) for row in app.top.winfo_children()
+                       for w in row.winfo_children())
         # Neither a shell refresh nor an unchanged re-scan should rebuild the list.
         home = app.top.winfo_children()[0]
         deck_y = app.deck.winfo_y()
@@ -134,6 +145,17 @@ def test_desktop_workflow(tmp_path, monkeypatch):
         app.navigate("create")
         wait()
         assert [game.appid for game in app.games] == ["570"]
+        assert "icon_source" not in app.policy()
+        assert not any(isinstance(w, ctk.CTkRadioButton) for row in app.top.winfo_children()
+                       for w in row.winfo_children())
+        game = app.games[0]
+        game.name, game.manifest_name = "\u793a\u4f8b", "Dota 2"
+        app.query = "dota"
+        app.game_rows()
+        assert app.filtered == [game] and app.game_slots[0][1].cget("text") == game.name
+        game.name, game.manifest_name = "Dota 2", ""
+        app.query = ""
+        app.game_rows()
         check = app.rows.winfo_children()[0].winfo_children()[0]
         check.toggle()
         assert app.selected == {"570"}
@@ -269,6 +291,23 @@ def test_desktop_workflow(tmp_path, monkeypatch):
         assert "Win11 workbench status check" in app.recent_label.cget("text")
         app.navigate("settings")
         wait()
+        app._notify("Theme test", warning=True)
+        light_bg = app.feedback.cget("bg")
+        system_mode.return_value = 1
+        wait(lambda: ctk.get_appearance_mode() == "Dark")
+        assert app.feedback.cget("bg") != light_bg
+        app._cycle_theme()
+        assert app.theme == "light" and ctk.get_appearance_mode() == "Light"
+        assert app.t("light") in app.settings_summary.get()
+        app._cycle_theme()
+        assert app.theme == "dark" and ctk.get_appearance_mode() == "Dark"
+        system_mode.return_value = 0
+        app._reset_all_settings()
+        wait()
+        assert "icon_source" not in app.policy()
+        assert app.theme == "system" and ctk.get_appearance_mode() == "Light"
+        assert app.t("system") in app.settings_summary.get()
+        assert app.t("system") in app.btn_theme.cget("text")
         # Active page is mapped and buttons join Tab order; hidden pages are unmapped (skipped by Tab)
         assert tk.Frame.cget(app.btn_primary_action, "takefocus") == "1"
         assert tk.Frame.cget(app.rescan, "takefocus") == "1"
@@ -277,3 +316,13 @@ def test_desktop_workflow(tmp_path, monkeypatch):
         assert not errors
     finally:
         root.destroy()
+
+
+def test_repeated_preview_reuses_pixels_until_icon_changes(tmp_path):
+    icon = tmp_path / "game.ico"
+    icon.write_bytes((Path(__file__).parents[1] / "src" / "steam_icon_fixer" / "app.ico").read_bytes())
+    entry = ShortcutEntry(tmp_path / "game.url", "1", "Game", "", str(icon), 0, ShortcutStatus.OK)
+    first = read_preview(entry)
+    assert first is not None and read_preview(entry) is first
+    icon.write_bytes(b"invalid")
+    assert read_preview(entry) is None

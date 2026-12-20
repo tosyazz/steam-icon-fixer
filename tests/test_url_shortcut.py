@@ -28,6 +28,7 @@ def _make_valid_ico(path: Path) -> Path:
 def test_parse_steam_url_appid() -> None:
     assert parse_steam_url_appid("steam://rungameid/730") == "730"
     assert parse_steam_url_appid("steam://launch/1245620/dialog") == "1245620"
+    assert parse_steam_url_appid("steam://rungameid/000730") == "730"
     assert parse_steam_url_appid("https://store.steampowered.com/app/730") is None
 
 
@@ -118,3 +119,11 @@ def test_create_url_shortcut_and_sanitize(tmp_path: Path) -> None:
     assert parsed is not None
     assert parsed.appid == "1091500"
     assert parsed.status == ShortcutStatus.OK
+
+
+def test_malformed_bom_does_not_stop_scan(tmp_path):
+    (tmp_path / "broken.url").write_bytes(b"\xff\xfeA")
+    (tmp_path / "valid.url").write_text("[InternetShortcut]\nURL=steam://run/570\n")
+    assert [e.appid for e in scan_steam_shortcuts([tmp_path])] == ["570"]
+    assert sanitize_shortcut_filename("CON.test") == "CON_game.test"
+    assert extract_icon_hash("A" * 40 + ".ICO") == "a" * 40

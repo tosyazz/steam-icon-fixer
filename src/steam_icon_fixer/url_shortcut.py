@@ -14,7 +14,7 @@ _STEAM_URL_RE = re.compile(
     r"^steam://(?:rungameid|launch|run)/(\d+)(?:[/?#].*)?$",
     re.IGNORECASE,
 )
-_SHA1_ICO_RE = re.compile(r"([0-9a-fA-F]{40})\.(?:ico|jpg|png)$")
+_SHA1_ICO_RE = re.compile(r"([0-9a-fA-F]{40})\.(?:ico|jpg|png)$", re.IGNORECASE)
 _INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _WINDOWS_RESERVED_NAMES = {
     "CON",
@@ -47,7 +47,7 @@ def read_text_auto(path: Path) -> tuple[str, str]:
     return raw.decode("utf-8", errors="replace"), "utf-8"
 
 
-def _write_url_text(path: Path, text: str) -> None:
+def _encode_url_text(text: str) -> bytes:
     """Write a .url file using an encoding Windows Explorer (url.dll) reads reliably."""
     # Normalize to CRLF for Windows .url compatibility
     normalized = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
@@ -55,30 +55,23 @@ def _write_url_text(path: Path, text: str) -> None:
         normalized += "\r\n"
 
     try:
-        raw = normalized.encode("ascii")
-        path.write_bytes(raw)
-        return
+        raw = normalized.encode("mbcs" if sys.platform == "win32" else "utf-8")
     except UnicodeEncodeError:
-        pass
+        raw = normalized.encode("utf-16")
 
-    if sys.platform == "win32":
-        try:
-            # Windows GetPrivateProfileStringA / url.dll handles local ANSI codepage natively
-            raw = normalized.encode("mbcs")
-            path.write_bytes(raw)
-            return
-        except UnicodeEncodeError:
-            # Fallback to UTF-16 LE with BOM, natively supported by GetPrivateProfileStringW
-            path.write_bytes(normalized.encode("utf-16"))
-            return
-
-    path.write_bytes(normalized.encode("utf-8"))
+    return raw
 
 
 def parse_steam_url_appid(url: str) -> str | None:
     """Extract the numeric Steam AppID from a steam:// URL."""
     match = _STEAM_URL_RE.match(url.strip())
-    return match.group(1) if match else None
+    if not match:
+        return None
+    try:
+        # "000730" and "730" are the same Steam application.
+        return str(int(match.group(1)))
+    except ValueError:
+        return None
 
 
 def extract_icon_hash(icon_file: str | None) -> str | None:
@@ -107,18 +100,33 @@ def _parse_url_sections(text: str) -> dict[str, dict[str, str]]:
     return sections
 
 
-def parse_shortcut_file(path: Path) -> ShortcutEntry | None:
-    """Parse a .url file and return a ShortcutEntry if it is a Steam game shortcut."""
+def _read_internet_shortcut(path: Path) -> dict[str, str] | None:
     if not path.is_file() or path.suffix.lower() != ".url":
         return None
 
     try:
         text, _ = read_text_auto(path)
-    except OSError:
+    except (OSError, UnicodeError):
         return None
 
-    sections = _parse_url_sections(text)
-    inet = sections.get("internetshortcut", {})
+    return _parse_url_sections(text).get("internetshortcut")
+
+
+def existing_steam_appids(directory: Path) -> set[str]:
+    """Check only URLs when finding missing games; icons may be on slow or offline drives."""
+    appids = set()
+    for path in directory.glob("*.url"):
+        inet = _read_internet_shortcut(path)
+        if inet and (appid := parse_steam_url_appid(inet.get("url", ""))):
+            appids.add(appid)
+    return appids
+
+
+def parse_shortcut_file(path: Path) -> ShortcutEntry | None:
+    """Parse a .url file and return a ShortcutEntry if it is a Steam game shortcut."""
+    inet = _read_internet_shortcut(path)
+    if not inet:
+        return None
     url = inet.get("url", "")
     appid = parse_steam_url_appid(url)
     if not appid:
@@ -257,7 +265,7 @@ def update_url_shortcut_icon(
             ]
         )
 
-    _write_url_text(path, "\n".join(out_lines))
+    path.write_bytes(_encode_url_text("\n".join(out_lines)))
 
 
 def sanitize_shortcut_filename(name: str, fallback_appid: str = "game") -> str:
@@ -265,9 +273,19 @@ def sanitize_shortcut_filename(name: str, fallback_appid: str = "game") -> str:
     cleaned = _INVALID_FILENAME_CHARS_RE.sub("", name).strip(" .")
     if not cleaned:
         cleaned = f"Steam_{fallback_appid}"
-    if cleaned.upper() in _WINDOWS_RESERVED_NAMES:
-        cleaned = f"{cleaned}_game"
+    base, dot, ext = cleaned.partition(".")
+    if base.upper() in _WINDOWS_RESERVED_NAMES:
+        cleaned = f"{base}_game{dot}{ext}"
     return cleaned
+
+
+class ShortcutAccessDenied(PermissionError):
+    """A new shortcut could not be opened. No data was written."""
+
+    def __init__(self, path: Path, data: bytes, cause: PermissionError) -> None:
+        super().__init__(cause.errno, cause.strerror or str(cause), str(path))
+        self.target = path
+        self.data = data
 
 
 def create_url_shortcut(
@@ -275,12 +293,21 @@ def create_url_shortcut(
     game: SteamGame,
     icon_file: Path | str | None = None,
     icon_index: int = 0,
+    *,
+    dry_run: bool = False,
+    reserved: set[Path] | None = None,
 ) -> Path:
-    """Create a standard Windows Steam .url shortcut in dest_dir."""
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    """Create a shortcut without overwriting unrelated or same-name entries."""
     stem = sanitize_shortcut_filename(game.name, fallback_appid=game.appid)
     target = dest_dir / f"{stem}.url"
+    if target.exists() or (reserved is not None and target in reserved):
+        target = dest_dir / f"{stem} ({game.appid}).url"
+        if target.exists() or (reserved is not None and target in reserved):
+            raise FileExistsError(f"Shortcut already exists: {target}")
+    if dry_run:
+        return target
 
+    dest_dir.mkdir(parents=True, exist_ok=True)
     lines = [
         "[{000214A0-0000-0000-C000-000000000046}]",
         "Prop3=19,0",
@@ -292,5 +319,13 @@ def create_url_shortcut(
     if icon_file:
         lines.append(f"IconFile={icon_file}")
 
-    _write_url_text(target, "\n".join(lines))
+    data = _encode_url_text("\n".join(lines))
+    try:
+        stream = target.open("xb")
+    except PermissionError as exc:
+        if os.path.lexists(target):
+            raise
+        raise ShortcutAccessDenied(target, data, exc) from exc
+    with stream:
+        stream.write(data)
     return target

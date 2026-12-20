@@ -110,3 +110,25 @@ def test_find_game_executables_ranking(tmp_path: Path) -> None:
     assert "UnityCrashHandler64.exe" not in names
     assert "unins000.exe" not in names
     assert "vcredist_x64.exe" not in names
+
+
+def test_pe_extraction_does_not_read_entire_binary(tmp_path, monkeypatch):
+    from steam_icon_fixer.pe_icon import extract_ico_bytes_from_pe
+
+    exe = tmp_path / "large.exe"
+    exe.write_bytes(_build_minimal_pe64_with_icon(_make_png_bytes()))
+    with exe.open("ab") as fh:
+        fh.truncate(8 * 1024 * 1024)
+
+    def unexpected_read(path):
+        raise AssertionError(f"whole-file read of {path}")
+
+    monkeypatch.setattr(Path, "read_bytes", unexpected_read)
+    assert is_valid_ico_bytes(extract_ico_bytes_from_pe(exe))
+    exe.write_bytes(b"")
+    assert extract_ico_bytes_from_pe(exe) is None
+    # PE32+ optional header truncated before NumberOfRvaAndSizes.
+    malformed = bytearray(_build_minimal_pe64_with_icon(_make_png_bytes())[:0x98 + 96])
+    struct.pack_into("<H", malformed, 0x80 + 4 + 16, 96)
+    exe.write_bytes(malformed)
+    assert extract_ico_bytes_from_pe(exe) is None
