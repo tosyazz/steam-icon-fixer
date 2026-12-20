@@ -1,0 +1,296 @@
+"""Steam .url Internet Shortcut parsing, diagnostics, safe updating, and creation."""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+from pathlib import Path
+
+from .icon_converter import validate_icon_file
+from .models import ShortcutEntry, ShortcutStatus, SteamGame
+
+_STEAM_URL_RE = re.compile(
+    r"^steam://(?:rungameid|launch|run)/(\d+)(?:[/?#].*)?$",
+    re.IGNORECASE,
+)
+_SHA1_ICO_RE = re.compile(r"([0-9a-fA-F]{40})\.(?:ico|jpg|png)$")
+_INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def read_text_auto(path: Path) -> tuple[str, str]:
+    """Read a .url file while detecting its encoding."""
+    raw = path.read_bytes()
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        return raw.decode("utf-16"), "utf-16"
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig"), "utf-8-sig"
+
+    encodings = ["utf-8"]
+    if sys.platform == "win32":
+        encodings.append("mbcs")
+    encodings.extend(["gbk", "cp1252"])
+
+    for enc in encodings:
+        try:
+            return raw.decode(enc), enc
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", errors="replace"), "utf-8"
+
+
+def _write_url_text(path: Path, text: str) -> None:
+    """Write a .url file using an encoding Windows Explorer (url.dll) reads reliably."""
+    # Normalize to CRLF for Windows .url compatibility
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+    if not normalized.endswith("\r\n"):
+        normalized += "\r\n"
+
+    try:
+        raw = normalized.encode("ascii")
+        path.write_bytes(raw)
+        return
+    except UnicodeEncodeError:
+        pass
+
+    if sys.platform == "win32":
+        try:
+            # Windows GetPrivateProfileStringA / url.dll handles local ANSI codepage natively
+            raw = normalized.encode("mbcs")
+            path.write_bytes(raw)
+            return
+        except UnicodeEncodeError:
+            # Fallback to UTF-16 LE with BOM, natively supported by GetPrivateProfileStringW
+            path.write_bytes(normalized.encode("utf-16"))
+            return
+
+    path.write_bytes(normalized.encode("utf-8"))
+
+
+def parse_steam_url_appid(url: str) -> str | None:
+    """Extract the numeric Steam AppID from a steam:// URL."""
+    match = _STEAM_URL_RE.match(url.strip())
+    return match.group(1) if match else None
+
+
+def extract_icon_hash(icon_file: str | None) -> str | None:
+    """Extract a 40-char Steam SHA1 icon hash from an IconFile path if present."""
+    if not icon_file:
+        return None
+    name = re.split(r"[\\/]", icon_file.strip().strip('"'))[-1]
+    match = _SHA1_ICO_RE.match(name)
+    return match.group(1).lower() if match else None
+
+
+def _parse_url_sections(text: str) -> dict[str, dict[str, str]]:
+    sections: dict[str, dict[str, str]] = {}
+    current_section = ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith((";", "#")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current_section = line[1:-1].strip().lower()
+            sections.setdefault(current_section, {})
+            continue
+        if "=" in line:
+            key, val = line.split("=", 1)
+            sections.setdefault(current_section, {})[key.strip().lower()] = val.strip()
+    return sections
+
+
+def parse_shortcut_file(path: Path) -> ShortcutEntry | None:
+    """Parse a .url file and return a ShortcutEntry if it is a Steam game shortcut."""
+    if not path.is_file() or path.suffix.lower() != ".url":
+        return None
+
+    try:
+        text, _ = read_text_auto(path)
+    except OSError:
+        return None
+
+    sections = _parse_url_sections(text)
+    inet = sections.get("internetshortcut", {})
+    url = inet.get("url", "")
+    appid = parse_steam_url_appid(url)
+    if not appid:
+        return None
+
+    raw_icon_file = inet.get("iconfile")
+    icon_file = raw_icon_file.strip().strip('"') if raw_icon_file else None
+    raw_index = inet.get("iconindex", "0")
+    try:
+        icon_index = int(raw_index)
+    except ValueError:
+        icon_index = 0
+
+    expected_hash = extract_icon_hash(icon_file)
+    status, detail = diagnose_icon_file(icon_file)
+
+    return ShortcutEntry(
+        path=path,
+        appid=appid,
+        name=path.stem,
+        url=url,
+        icon_file=icon_file,
+        icon_index=icon_index,
+        status=status,
+        detail=detail,
+        expected_hash=expected_hash,
+    )
+
+
+def diagnose_icon_file(icon_file: str | None) -> tuple[ShortcutStatus, str]:
+    """Diagnose the health of an IconFile value from a Steam .url shortcut."""
+    if not icon_file or not icon_file.strip():
+        return ShortcutStatus.MISSING_ICON_FIELD, "No IconFile entry in .url"
+
+    expanded = os.path.expandvars(icon_file.strip().strip('"'))
+    icon_path = Path(expanded)
+    is_valid, reason = validate_icon_file(icon_path)
+    if is_valid:
+        return ShortcutStatus.OK, str(icon_path)
+    if reason == "missing":
+        return ShortcutStatus.MISSING_ICON_FILE, f"Missing file: {icon_path}"
+    if reason == "unsupported":
+        return ShortcutStatus.UNSUPPORTED_ICON_FORMAT, f"Unsupported format: {icon_path.suffix}"
+    return ShortcutStatus.CORRUPT_ICON_FILE, f"Invalid/corrupt icon file: {icon_path}"
+
+
+def scan_steam_shortcuts(
+    directories: list[Path],
+    *,
+    recursive: bool = False,
+) -> list[ShortcutEntry]:
+    """Scan one or more directories for Steam .url shortcuts."""
+    entries: list[ShortcutEntry] = []
+    seen_paths: set[str] = set()
+
+    for directory in directories:
+        if not directory.is_dir():
+            continue
+        iterator = directory.rglob("*.url") if recursive else directory.glob("*.url")
+        for url_path in sorted(iterator):
+            try:
+                norm_key = os.path.normcase(str(url_path.resolve()))
+            except OSError:
+                norm_key = os.path.normcase(str(url_path))
+            if norm_key in seen_paths:
+                continue
+            seen_paths.add(norm_key)
+
+            entry = parse_shortcut_file(url_path)
+            if entry is not None:
+                entries.append(entry)
+
+    return entries
+
+
+def update_url_shortcut_icon(
+    path: Path,
+    icon_file: Path | str,
+    icon_index: int = 0,
+) -> None:
+    """Safely update IconFile and IconIndex inside an existing .url file, preserving structure."""
+    text, _ = read_text_auto(path)
+    lines = text.splitlines()
+    icon_str = str(icon_file)
+
+    out_lines: list[str] = []
+    in_inet = False
+    found_inet = False
+    updated_file = False
+    updated_index = False
+
+    def flush_missing_keys() -> None:
+        nonlocal updated_file, updated_index
+        if not updated_index:
+            out_lines.append(f"IconIndex={icon_index}")
+            updated_index = True
+        if not updated_file:
+            out_lines.append(f"IconFile={icon_str}")
+            updated_file = True
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_inet:
+                flush_missing_keys()
+            section_name = stripped[1:-1].strip().lower()
+            in_inet = section_name == "internetshortcut"
+            if in_inet:
+                found_inet = True
+            out_lines.append(line)
+            continue
+
+        if in_inet and "=" in line:
+            key = line.split("=", 1)[0].strip().lower()
+            if key == "iconfile":
+                if not updated_file:
+                    out_lines.append(f"IconFile={icon_str}")
+                    updated_file = True
+                continue
+            if key == "iconindex":
+                if not updated_index:
+                    out_lines.append(f"IconIndex={icon_index}")
+                    updated_index = True
+                continue
+
+        out_lines.append(line)
+
+    if in_inet:
+        flush_missing_keys()
+    elif not found_inet:
+        out_lines.extend(
+            [
+                "[InternetShortcut]",
+                f"IconIndex={icon_index}",
+                f"IconFile={icon_str}",
+            ]
+        )
+
+    _write_url_text(path, "\n".join(out_lines))
+
+
+def sanitize_shortcut_filename(name: str, fallback_appid: str = "game") -> str:
+    """Convert a Steam game display name into a valid Windows filename stem."""
+    cleaned = _INVALID_FILENAME_CHARS_RE.sub("", name).strip(" .")
+    if not cleaned:
+        cleaned = f"Steam_{fallback_appid}"
+    if cleaned.upper() in _WINDOWS_RESERVED_NAMES:
+        cleaned = f"{cleaned}_game"
+    return cleaned
+
+
+def create_url_shortcut(
+    dest_dir: Path,
+    game: SteamGame,
+    icon_file: Path | str | None = None,
+    icon_index: int = 0,
+) -> Path:
+    """Create a standard Windows Steam .url shortcut in dest_dir."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    stem = sanitize_shortcut_filename(game.name, fallback_appid=game.appid)
+    target = dest_dir / f"{stem}.url"
+
+    lines = [
+        "[{000214A0-0000-0000-C000-000000000046}]",
+        "Prop3=19,0",
+        "[InternetShortcut]",
+        "IDList=",
+        f"IconIndex={icon_index}",
+        f"URL=steam://rungameid/{game.appid}",
+    ]
+    if icon_file:
+        lines.append(f"IconFile={icon_file}")
+
+    _write_url_text(target, "\n".join(lines))
+    return target
