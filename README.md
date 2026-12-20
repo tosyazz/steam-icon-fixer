@@ -1,4 +1,8 @@
-# SteamIconFixer
+<p align="center">
+  <img src="docs/assets/app-icon.png" alt="SteamIconFixer 图标" width="132" height="132">
+</p>
+
+<h1 align="center">SteamIconFixer</h1>
 
 <p align="center">
   <b>一键修复 Windows 上 Steam 游戏桌面快捷方式图标丢失 / 变白板问题</b><br>
@@ -9,6 +13,18 @@
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?logo=windows">
   <img alt="Python" src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-2ea44f">
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshot-zh-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/screenshot-zh-light.png">
+    <img src="docs/assets/screenshot-zh-light.png" alt="SteamIconFixer 中文界面：扫描快捷方式、标记异常并一键修复" width="900">
+  </picture>
+</p>
+
+<p align="center">
+  <sub>界面预览（演示数据） · 随 GitHub 主题切换浅色 / 深色</sub>
 </p>
 
 ---

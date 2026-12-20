@@ -1,4 +1,8 @@
-# SteamIconFixer
+<p align="center">
+  <img src="docs/assets/app-icon.png" alt="SteamIconFixer icon" width="132" height="132">
+</p>
+
+<h1 align="center">SteamIconFixer</h1>
 
 <p align="center">
   <b>One-click repair for blank/missing Steam desktop shortcut icons on Windows</b><br>
@@ -9,6 +13,18 @@
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6?logo=windows">
   <img alt="Python" src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-2ea44f">
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshot-en-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/screenshot-en-light.png">
+    <img src="docs/assets/screenshot-en-light.png" alt="SteamIconFixer interface in English: scanning shortcuts, highlighting issues and repairing them in one click" width="900">
+  </picture>
+</p>
+
+<p align="center">
+  <sub>Interface preview (demo data) · switches between light and dark with the GitHub theme</sub>
 </p>
 
 ---
