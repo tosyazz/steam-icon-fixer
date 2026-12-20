@@ -2,7 +2,7 @@
 
 - `app-icon.png` is a 256 × 256 PNG export of the application icon
   (`src/steam_icon_fixer/app.ico`).
-- `screenshot-{zh,en}-{light,dark}.png` are screenshots of the real v1.2.0
+- `screenshot-{zh,en}-{light,dark}.png` are screenshots of the real v1.2.1
   Windows GUI in Chinese and English, in both bundled themes.
 
 The screenshots use a synthetic demo desktop: three deliberately broken

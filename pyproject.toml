@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "steam-icon-fixer"
-version = "1.2.0"
+version = "1.2.1"
 description = "Repair missing or blank Steam desktop shortcut icons with Steam's official artwork, generate missing shortcuts, and refresh Windows icon cache."
 readme = "README.md"
 license = { text = "MIT" }

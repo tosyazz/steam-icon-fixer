@@ -150,7 +150,7 @@ If Windows restricts access to the temp or app data folders, append `--portable`
 
 The build bundles only components the app actually uses: the BMP/ICO/PNG decoders needed for icon validation, native WinHTTP for official icon downloads (no urllib/OpenSSL), and the Tcl/Tk scripts plus Windows code pages and English/Chinese message catalogs required by the Tkinter UI. Unused image formats, the legacy download stack, Tcl timezone data and other languages are left out; local portable builds shrank from about 13.2 MB to about 8.6 MB.
 
-Pushing a version tag (e.g., `git tag v1.2.0 && git push origin v1.2.0`) automatically triggers GitHub Actions to run tests, package both executables with SHA256 checksums, and publish a GitHub Release.
+Pushing a version tag (e.g., `git tag v1.2.1 && git push origin v1.2.1`) automatically triggers GitHub Actions to run tests, package both executables with SHA256 checksums, and publish a GitHub Release.
 
 ---
 
