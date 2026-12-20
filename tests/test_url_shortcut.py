@@ -5,6 +5,7 @@ from pathlib import Path
 
 from PIL import Image
 
+from steam_icon_fixer.icon_converter import validate_icon_file
 from steam_icon_fixer.models import ShortcutStatus, SteamGame
 from steam_icon_fixer.url_shortcut import (
     create_url_shortcut,
@@ -127,3 +128,15 @@ def test_malformed_bom_does_not_stop_scan(tmp_path):
     assert [e.appid for e in scan_steam_shortcuts([tmp_path])] == ["570"]
     assert sanitize_shortcut_filename("CON.test") == "CON_game.test"
     assert extract_icon_hash("A" * 40 + ".ICO") == "a" * 40
+
+
+def test_icon_validation_detects_same_size_rewrites(tmp_path: Path) -> None:
+    # NTFS can preserve mtime across quick same-size rewrites, so validation
+    # must read the current content rather than trusting file metadata alone.
+    ico = _make_valid_ico(tmp_path / "rewritten.ico")
+    original = ico.read_bytes()
+    assert validate_icon_file(ico) == (True, "ok")
+    ico.write_bytes(b"\0" * len(original))
+    assert validate_icon_file(ico) == (False, "corrupt")
+    ico.write_bytes(original)
+    assert validate_icon_file(ico) == (True, "ok")

@@ -132,7 +132,9 @@ python scripts/build_exe.py --console  # 生成 dist/SteamIconFixer-CLI.exe（�
 
 若 Windows 限制临时目录或应用数据目录的写入权限，构建时可追加 `--portable`。请从自己信任且可写的文件夹启动便携版。程序会在当前工作目录临时解包，还原点默认保存在 EXE 旁的 `SteamIconFixer-data\backups`，移动程序时请一同保留。指定 `--backup-dir` 可覆盖备份位置。默认构建与 GitHub 发布流程仍使用系统临时目录和原备份位置。
 
-推送版本标签（例如 `git tag v1.1.0 && git push origin v1.1.0`）时，GitHub Actions 会自动运行全部单元测试、打包两个 Windows `.exe` 与 SHA256 校验文件并发布到 GitHub Release。
+打包脚本只收集实际会用到的组件：图标校验所需的 BMP/ICO/PNG 解码器、WinHTTP 官方图标下载（不再打包 urllib/OpenSSL），以及 Tkinter 界面所需的 Tcl/Tk 脚本与当前 Windows 代码页、中文/英文消息文件。未使用的其它图像格式、旧下载栈、Tcl 时区库和其余语言数据不会进入 EXE；本地便携版由此前的约 13.2 MB 降至约 8.6 MB。
+
+推送版本标签（例如 `git tag v1.2.0 && git push origin v1.2.0`）时，GitHub Actions 会自动运行全部单元测试、打包两个 Windows `.exe` 与 SHA256 校验文件并发布到 GitHub Release。
 
 ---
 

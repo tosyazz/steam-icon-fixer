@@ -19,57 +19,22 @@ from .app_dirs import default_data_dir, directory_is_writable, portable_data_dir
 from .icon_converter import is_valid_ico_bytes
 from .models import IconSource
 from .steam_names import AppInfo, library_info
-
-_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SteamIconFixer/1.0"
-_CDN_HOSTS = (
-    "cdn.cloudflare.steamstatic.com",
-    "media.steampowered.com",
-    "shared.fastly.steamstatic.com",
+from .winhttp_client import (
+    MAX_ICON_DOWNLOAD_BYTES as _MAX_ICON_DOWNLOAD_BYTES,
+    OFFICIAL_ICON_HOSTS as _CDN_HOSTS,
+    fetch_official_icon,
+    is_official_steam_url,
 )
 
 FetcherFn = Callable[[str, float], bytes | None]
-_MAX_ICON_DOWNLOAD_BYTES = 4 * 1024 * 1024
-
-
-def _is_official_icon_url(url: str) -> bool:
-    from urllib.parse import urlsplit
-
-    try:
-        parts = urlsplit(url)
-    except ValueError:
-        return False
-    return parts.scheme.lower() == "https" and (parts.hostname or "").lower() in _CDN_HOSTS
 
 
 def default_http_fetch(url: str, timeout: float = 8.0) -> bytes | None:
-    """Download raw bytes from an official Steam CDN URL with conservative limits."""
-    import urllib.error
-    import urllib.request
-    from http.client import HTTPException
+    """Download an official Steam icon through Windows' native WinHTTP stack."""
+    return fetch_official_icon(url, timeout)
 
-    if not _is_official_icon_url(url):
-        return None
 
-    class _OfficialRedirectHandler(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            if not _is_official_icon_url(newurl):
-                raise urllib.error.URLError("redirect outside the official Steam CDN hosts")
-            return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
-        opener = urllib.request.build_opener(_OfficialRedirectHandler())
-        with opener.open(req, timeout=timeout) as resp:
-            if getattr(resp, "status", 200) != 200:
-                return None
-            if not _is_official_icon_url(resp.geturl()):
-                return None
-            data = resp.read(_MAX_ICON_DOWNLOAD_BYTES + 1)
-            if len(data) > _MAX_ICON_DOWNLOAD_BYTES:
-                return None
-            return data
-    except (HTTPException, urllib.error.URLError, TimeoutError, OSError, ValueError):
-        return None
+_is_official_icon_url = is_official_steam_url
 
 
 def _default_fallback_icon_dir() -> Path:

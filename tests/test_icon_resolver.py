@@ -378,43 +378,17 @@ def test_uppercase_clienticon_digest_is_normalized(tmp_path: Path) -> None:
     assert resolver.last_error is None
 
 
-def test_default_http_fetch_accepts_only_official_hosts_and_caps_body(monkeypatch) -> None:
+def test_default_http_fetch_delegates_to_winhttp_with_timeout(monkeypatch) -> None:
     url = _cdn_url("cdn.cloudflare.steamstatic.com", "a" * 40)
-    oversized = b"x" * (icon_resolver._MAX_ICON_DOWNLOAD_BYTES + 1)
-    seen_timeouts: list[float | None] = []
+    calls: list[tuple[str, float]] = []
 
-    class _Response:
-        status = 200
+    def fake_fetch(requested: str, timeout: float = 8.0) -> bytes:
+        calls.append((requested, timeout))
+        return b"ico bytes"
 
-        def __init__(self, data: bytes) -> None:
-            self._data = data
-
-        def geturl(self) -> str:
-            return url
-
-        def read(self, amount: int = -1) -> bytes:
-            return self._data[:amount] if amount >= 0 else self._data
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            return False
-
-    class _Opener:
-        def __init__(self, data: bytes) -> None:
-            self._data = data
-
-        def open(self, req, timeout=None):
-            seen_timeouts.append(timeout)
-            return _Response(self._data)
-
-    monkeypatch.setattr("urllib.request.build_opener", lambda *handlers: _Opener(oversized))
-    assert default_http_fetch(url, timeout=2.5) is None
-    assert seen_timeouts == [2.5]
-
-    monkeypatch.setattr("urllib.request.build_opener", lambda *handlers: _Opener(b"ico bytes"))
-    assert default_http_fetch(url) == b"ico bytes"
-    # Non-official or plain-HTTP URLs are refused before any request is opened.
-    assert default_http_fetch("https://evil.example/icon.ico") is None
-    assert default_http_fetch("http://cdn.cloudflare.steamstatic.com/icon.ico") is None
+    monkeypatch.setattr(icon_resolver, "fetch_official_icon", fake_fetch)
+    assert default_http_fetch(url, timeout=2.5) == b"ico bytes"
+    assert calls == [(url, 2.5)]
+    # URL and redirect policy is enforced by the WinHTTP client module.
+    assert not icon_resolver._is_official_icon_url("https://evil.example/icon.ico")
+    assert not icon_resolver._is_official_icon_url("http://cdn.cloudflare.steamstatic.com/icon.ico")

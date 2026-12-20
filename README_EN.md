@@ -132,7 +132,9 @@ python scripts/build_exe.py --console  # Builds dist/SteamIconFixer-CLI.exe (CLI
 
 If Windows restricts access to the temp or app data folders, append `--portable` to either build command. Launch the portable build from a trusted, writable folder. Temporary files are extracted in the working directory. Restore points default to `SteamIconFixer-data\backups` beside the EXE. Keep this folder when moving the app, or specify `--backup-dir` to override the location. Default and release builds retain the usual temp and backup locations.
 
-Pushing a version tag (e.g., `git tag v1.1.0 && git push origin v1.1.0`) automatically triggers GitHub Actions to run tests, package both executables with SHA256 checksums, and publish a GitHub Release.
+The build bundles only components the app actually uses: the BMP/ICO/PNG decoders needed for icon validation, native WinHTTP for official icon downloads (no urllib/OpenSSL), and the Tcl/Tk scripts plus Windows code pages and English/Chinese message catalogs required by the Tkinter UI. Unused image formats, the legacy download stack, Tcl timezone data and other languages are left out; local portable builds shrank from about 13.2 MB to about 8.6 MB.
+
+Pushing a version tag (e.g., `git tag v1.2.0 && git push origin v1.2.0`) automatically triggers GitHub Actions to run tests, package both executables with SHA256 checksums, and publish a GitHub Release.
 
 ---
 

@@ -15,7 +15,7 @@ PACKAGE_DIR = ROOT / "src" / "steam_icon_fixer"
 
 
 _EXCLUDED_MODULES = (
-    # Heavy Pillow optional codecs/engines unused by SteamIconFixer (saves ~5.3 MB compressed)
+    # Heavy Pillow optional codecs/engines unused by SteamIconFixer.
     "PIL.AvifImagePlugin",
     "PIL._avif",
     "PIL._imagingft",
@@ -29,6 +29,21 @@ _EXCLUDED_MODULES = (
     "PIL.FpxImagePlugin",
     "PIL.MicImagePlugin",
     "PIL.PdfParser",
+    # The app displays official .ico files only. Avoid bundling other Pillow
+    # format plugins (and the large codec DLLs some of them depend on).
+    # Keep Bmp/Gimp/Palette/Png/Chops/Sequence: Pillow's ICO decoder imports
+    # them at runtime when opening a PNG- or BMP-backed icon.
+    "PIL.GifImagePlugin",
+    "PIL.JpegImagePlugin",
+    "PIL.JpegPresets",
+    "PIL.MpoImagePlugin",
+    "PIL.PpmImagePlugin",
+    "PIL.TiffImagePlugin",
+    "PIL.WebPImagePlugin",
+    "PIL._webp",
+    "PIL.ImageDraw2",
+    "PIL.ImageFilter",
+    "PIL.ImageShow",
     # Unused stdlib modules (keep decimal: PIL.PngImagePlugin imports fractions -> decimal)
     "unittest",
     "pydoc",
@@ -45,6 +60,63 @@ _EXCLUDED_MODULES = (
     "poplib",
     "telnetlib",
     "test",
+    # HTTPS downloads use Windows WinHTTP instead of urllib + OpenSSL.  These
+    # entries keep the corresponding stdlib modules and OpenSSL DLLs out of
+    # the distribution.
+    "urllib.request",
+    "http.client",
+    "http.cookiejar",
+    "ssl",
+    "_ssl",
+    "_hashlib",
+    # More stdlib code that PyInstaller discovers through optional imports or
+    # platform branches, but which neither the CLI nor the GUI loads.  Keep
+    # decimal/_decimal, fractions and numbers: decoding PNG-backed ICO data
+    # through Pillow needs them.
+    "importlib.metadata",
+    "importlib.resources",
+    "email",
+    "tarfile",
+    # Keep zipfile: PyInstaller's inspect runtime hook opens base_library.zip
+    # at startup before the application code runs.
+    "gzip",
+    "bz2",
+    "lzma",
+    "_bz2",
+    "_lzma",
+    "pickle",
+    "_pickle",
+    "_compat_pickle",
+    "pprint",
+    "statistics",
+    "_statistics",
+    "xml",
+    "_elementtree",
+    "pyexpat",
+    "unicodedata",
+    "encodings.idna",
+    "stringprep",
+    "_pydecimal",
+    "_pydatetime",
+    "py_compile",
+    "tracemalloc",
+    # Remaining modules PyInstaller collects from optional/platform-specific
+    # imports.  None is loaded by the GUI, CLI, Tkinter, Pillow's ICO decoder,
+    # WinHTTP/ctypes or hashlib in the frozen app (verified from sys.modules
+    # after startup and after opening an official PNG-backed ICO).
+    "calendar",
+    "_strptime",
+    "getopt",
+    "quopri",
+    "shlex",
+    "ctypes.util",
+    "ctypes._aix",
+    "ctypes.macholib",
+    "darkdetect._mac_detect",
+    "darkdetect._linux_detect",
+    "darkdetect._dummy",
+    "PIL._typing",
+    "importlib.readers",
 )
 
 
