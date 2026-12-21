@@ -16,7 +16,7 @@ from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
-from . import __version__
+from . import __version__, steam_names
 from .desktop_watch import POLL_MS, DesktopWatch
 from .diagnostics import diagnose, repair_diagnosis
 from .gui_feedback import Feedback
@@ -183,6 +183,8 @@ class SteamIconFixerApp:
         self.shortcut_query = ""
         self.shortcut_search_timer = None
         self.games: list[SteamGame] = []
+        self.games_language: str | None = None
+        self.language_timer: str | None = None
         self.present: set[str] = set()
         self.selected: set[str] = set()
         self.tools_ready = False
@@ -648,6 +650,11 @@ class SteamIconFixerApp:
             self.shortcut_search_timer = None
         self.views[previous].hide()
         self.page = page
+        if self.language_timer is not None:
+            self.root.after_cancel(self.language_timer)
+            self.language_timer = None
+        if page == "create":
+            self.language_timer = self.root.after(2000, self._check_steam_language)
         self.notice = ""
         self.feedback.clear()
         self.root.focus_set()
@@ -663,7 +670,9 @@ class SteamIconFixerApp:
         stale = monotonic() - self.loaded_at.get(page, 0) > 30 or page not in self.loaded_at
         if page == "repair" and not self.scanned:
             self.scan()
-        elif page == "create" and self.service.steam_path and stale:
+        elif page == "create" and self.service.steam_path and (
+            stale or self.games_language != steam_names.client_language()
+        ):
             self.find_games()
         elif not self.view.rendered:
             self.draw()
@@ -1145,6 +1154,16 @@ class SteamIconFixerApp:
             self.find_games()
 
     # ------------------------------------------------------------------ View 2: Create Missing
+    def _check_steam_language(self):
+        """Only check the language while the list is visible. Rescan only on change."""
+        self.language_timer = None
+        if self.page != "create":
+            return
+        if (not self.busy and self.service.steam_path and "create" in self.loaded_at
+                and self.games_language != steam_names.client_language()):
+            self.find_games()
+        self.language_timer = self.root.after(2000, self._check_steam_language)
+
     def find_games(self):
         self.games = []
         self.present.clear()
@@ -1152,12 +1171,14 @@ class SteamIconFixerApp:
             self.selected.clear()
             self.draw()
             return
+        language = steam_names.client_language()
         work = partial(
             self.service.list_shortcut_status, self.destination,
             include_tools=self.options["tools"].get(), include_public=self.destination == self.desktop,
         )
 
         def ready(data):
+            self.games_language = language
             self.games, self.present = data
             self.selected.intersection_update(g.appid for g in self.games if g.appid not in self.present)
             summary = self.t("missing_games_summary", missing=len(self.games) - len(self.present), total=len(self.games))
@@ -1451,11 +1472,17 @@ class SteamIconFixerApp:
             return
         destination, policy = self.destination, self.policy()
         include_public = destination == self.desktop
+        language = self.games_language
+        include_tools = self.options["tools"].get()
 
         def work():
             # Steam may have added a shortcut since the list was displayed.
             current = self.service.shortcut_ids(destination, include_public=include_public)
             pending = [game for game in games if game.appid not in current]
+            if pending and language != steam_names.client_language():
+                # Steam changed language between the last UI check and this click.
+                latest = self.service.list_installed_games(include_tools=include_tools)
+                pending = [latest[g.appid] for g in pending if g.appid in latest]
             if not pending:
                 return []
             return self.service.create_missing_shortcuts(

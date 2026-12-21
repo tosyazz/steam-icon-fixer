@@ -469,3 +469,81 @@ def test_repeated_preview_reuses_pixels_until_icon_changes(tmp_path):
     assert first is not None and read_preview(entry) is first
     icon.write_bytes(b"invalid")
     assert read_preview(entry) is None
+
+
+def test_create_tab_tracks_steam_language_without_renaming_shortcuts(tmp_path, monkeypatch):
+    from steam_icon_fixer import steam_names
+    from tests.test_steam_names import TITLE, _cache
+
+    steam, desktop = _setup_mock_steam_env(tmp_path)
+    _cache(steam, 42)
+    original = desktop / "Counter-Strike 2.url"
+    before = original.read_bytes()
+    language = Mock(return_value="schinese")
+    monkeypatch.setattr(steam_names, "client_language", language)
+    monkeypatch.setattr(SteamIconFixerService, "default_scan_dirs", lambda _: [desktop])
+    monkeypatch.setattr(SteamIconFixerService, "default_desktop_dir", lambda _: desktop)
+    monkeypatch.setattr("steam_icon_fixer.service.get_public_desktop_dir", lambda: None)
+    try:
+        root = ctk.CTk()
+    except tk.TclError as exc:
+        if "display" in str(exc).lower():
+            pytest.skip("Tk needs a display")
+        raise
+
+    errors = []
+    root.report_callback_exception = lambda _, error, _tb: errors.append(error)
+
+    def wait(ready):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            root.update()
+            if errors:
+                raise errors[0]
+            if ready() and not app.busy:
+                return
+            time.sleep(0.01)
+        pytest.fail(f"Stale titles: {app.games_language}, {app.games}")
+
+    try:
+        app = SteamIconFixerApp(root, lang="en", steam_path=steam)
+        app.options["online"].set(False)
+        app.options["auto_refresh"].set(False)
+        wait(lambda: app.scanned)
+        app.navigate("create")
+        wait(lambda: app.games_language == "schinese")
+        check = app.game_slots[0][1]
+        assert check.cget("text") == TITLE and app.tr.lang == "en"
+        check.toggle()
+        assert app.selected == {"570"}
+        app.navigate("settings")
+        assert app.language_timer is None
+        language.return_value = "japanese"
+        app.navigate("create")
+        assert app.busy  # A new Steam locale invalidates even a fresh list.
+        wait(lambda: app.games_language == "japanese")
+        assert check.cget("text") == "JP" and check.get()
+
+        # An open tab should pick up changes without polling the game library.
+        language.return_value = "english"
+        wait(lambda: app.games_language == "english")
+        assert check.cget("text") == "Library Default" and check.get()
+        app.query = "dota"
+        app.game_rows()
+        assert [g.appid for g in app.filtered] == ["570"]
+        app.query = ""
+        app.game_rows()
+
+        # A click just before the next language check must use the new name.
+        language.return_value = "schinese"
+        app.create_selected()
+        wait(lambda: app.present == {"570", "730"})
+        assert (desktop / (TITLE + ".url")).is_file()
+        language.return_value = "japanese"
+        wait(lambda: app.games_language == "japanese")
+        assert {c.cget("text") for _, c, _ in app.game_slots[:2]} == {"Counter-Strike 2", "JP"}
+        assert all(c.get() and c.cget("state") == "disabled" for _, c, _ in app.game_slots[:2])
+        assert {p.name for p in desktop.iterdir()} == {original.name, TITLE + ".url"}
+        assert original.read_bytes() == before
+    finally:
+        root.destroy()
