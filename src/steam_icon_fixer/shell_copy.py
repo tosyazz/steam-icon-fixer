@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import os
 import sys
+from contextlib import ExitStack
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+from .app_dirs import system_temp_dir
 
 
 def copy_shortcuts_with_consent(files: dict[Path, bytes]) -> dict[Path, str]:
@@ -16,8 +19,9 @@ def copy_shortcuts_with_consent(files: dict[Path, bytes]) -> dict[Path, str]:
         return {p: "Permission denied" for p in files}
     errors: dict[Path, str] = {}
     destination = next(iter(files)).parent
-    with TemporaryDirectory(prefix="SteamIconFixer-") as temp:
-        staged = []
+    temporary = system_temp_dir()
+    with ExitStack() as cleanup:
+        staged: dict[Path, Path] = {}
         for target, data in files.items():
             if target.parent != destination or target.suffix.lower() != ".url":
                 errors[target] = "Unexpected shortcut destination"
@@ -25,9 +29,11 @@ def copy_shortcuts_with_consent(files: dict[Path, bytes]) -> dict[Path, str]:
             if os.path.lexists(target):
                 errors[target] = "Shortcut already exists"
                 continue
-            src = Path(temp) / target.name
-            src.write_bytes(data)
-            staged.append(src)
+            src = temporary / f"SteamIconFixer-{uuid4().hex}.url"
+            with src.open("xb") as stream:
+                cleanup.callback(src.unlink, missing_ok=True)
+                stream.write(data)
+            staged[src] = target
         if not staged:
             return errors
 
@@ -36,9 +42,8 @@ def copy_shortcuts_with_consent(files: dict[Path, bytes]) -> dict[Path, str]:
             _shell_copy(staged, destination.absolute())
         except OSError as exc:
             problem = str(exc)
-        # A cancelled batch can have completed some copies. Back up only verified files.
-        for src in staged:
-            target = destination / src.name
+        # A cancelled batch can have completed some copies. Report success only for verified files.
+        for target in staged.values():
             try:
                 if target.is_symlink() or target.read_bytes() != files[target]:
                     errors[target] = "Could not verify the new shortcut"
@@ -47,7 +52,7 @@ def copy_shortcuts_with_consent(files: dict[Path, bytes]) -> dict[Path, str]:
     return errors
 
 
-def _shell_copy(sources: list[Path], destination: Path) -> None:
+def _shell_copy(sources: dict[Path, Path], destination: Path) -> None:
     """IFileOperation on the calling worker's STA. No overwrite auto-confirmation."""
     import ctypes as c
     from uuid import UUID
@@ -82,8 +87,8 @@ def _shell_copy(sources: list[Path], destination: Path) -> None:
         method(op, 5, c.c_uint)(op, 0x0004 | 0x0400 | 0x00040000)
         dest = item(destination)
         copy_item = method(op, 16, ptr, ptr, c.c_wchar_p, ptr)
-        for src in sources:
-            copy_item(op, item(src), dest, src.name, None)
+        for src, target in sources.items():
+            copy_item(op, item(src), dest, target.name, None)
         method(op, 21)(op)  # PerformOperations
     finally:
         for obj in reversed(objects):

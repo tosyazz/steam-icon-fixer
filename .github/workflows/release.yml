@@ -37,6 +37,11 @@ jobs:
       - name: Build Windows CLI executable
         run: python scripts/build_exe.py --console
 
+      - name: Verify packaged offline repair and cleanup
+        env:
+          SIF_TEST_DIST: dist
+        run: python -m pytest -q tests/test_packaged.py
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:

@@ -241,7 +241,6 @@ def extract_ico_from_pe(pe_path: Path, output_path: Path | None) -> bool:
     if not ico_bytes:
         return False
     if output_path is not None:
-        output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_bytes(ico_bytes)
     return True
 

@@ -17,6 +17,8 @@ from tkinter import filedialog, messagebox
 import customtkinter as ctk
 
 from . import __version__
+from .desktop_watch import POLL_MS, DesktopWatch
+from .diagnostics import diagnose, repair_diagnosis
 from .gui_feedback import Feedback
 from .gui_motion import Motion, SmoothList
 from .gui_widgets import (
@@ -45,6 +47,7 @@ from .gui_widgets import (
     TINT,
     TINT_EDGE,
     WARN,
+    ActionTip,
     attach_focus_ring,
     button,
     clear,
@@ -58,10 +61,11 @@ from .gui_widgets import (
     win_card,
 )
 from .i18n import Translator
-from .models import BackupSnapshot, ShortcutEntry, SteamGame
+from .models import ShortcutEntry, SteamGame
+from .native_cache import fill_cache, inspect_cache
 from .service import SteamIconFixerService
+from .steam_hosts import apply_confirmed_hosts, inspect_hosts_restore
 from .steam_locator import is_valid_steam_dir
-from .windows_shell import open_folder_in_explorer
 
 PAGE_SIZE = 16
 DEFAULT_THEME = "system"
@@ -148,7 +152,6 @@ class SteamIconFixerApp:
         *,
         lang: str | None = None,
         steam_path: Path | str | None = None,
-        backup_root: Path | None = None,
         theme: str | None = None,
     ) -> None:
         self.root = root
@@ -169,7 +172,7 @@ class SteamIconFixerApp:
         self.writing = False
         self.events = queue.SimpleQueue()
         self.service: SteamIconFixerService | None = None
-        self.startup = partial(SteamIconFixerService, steam_path=steam_path, backup_root=backup_root)
+        self.startup = partial(SteamIconFixerService, steam_path=steam_path)
         self.defaults: list[Path] = []
         self.folders: list[Path] = []
         self.entries: list[ShortcutEntry] = []
@@ -180,15 +183,17 @@ class SteamIconFixerApp:
         self.shortcut_query = ""
         self.shortcut_search_timer = None
         self.games: list[SteamGame] = []
-        self.total = 0
+        self.present: set[str] = set()
         self.selected: set[str] = set()
         self.tools_ready = False
         self.search_timer = None
         self.query = ""
-        self.snapshots: list[BackupSnapshot] = []
+        self.watch: DesktopWatch | None = None
+        self.watch_timer = None
+        self.confirming = False
         self.options = {
             key: tk.BooleanVar(root, value=key in ("online", "auto_refresh"))
-            for key in ("recursive", "online", "auto_refresh", "force", "tools", "animations")
+            for key in ("recursive", "online", "auto_refresh", "force", "tools", "animations", "watch")
         }
         # Animations off by default for instant crisp Win11 tool responsiveness
         self.motion.enabled = self.options["animations"].get()
@@ -206,6 +211,12 @@ class SteamIconFixerApp:
 
         self._build_topbar()
         self._build_workbench()
+        self.action_tip = ActionTip(self.action_card, {
+            self.btn_diagnose: lambda: self.t("tip_diagnose"),
+            self.btn_primary_action: self._primary_hint,
+            self.rescan: self._reload_hint,
+            self.btn_refresh_desktop: lambda: self.t("tip_refresh"),
+        })
         self._bind_shortcuts()
         self.initialize()
 
@@ -257,8 +268,14 @@ class SteamIconFixerApp:
         # Card 2: Quick Actions Card
         self.action_card = win_card(self.side)
         self.action_card.pack(fill="x", pady=(0, 12))
-        self.lbl_actions_card = label(self.action_card, self.t("actions_card"), 13, TEXT, True)
-        self.lbl_actions_card.pack(anchor="w", padx=14, pady=(12, 10))
+        actions_header = panel(self.action_card)
+        actions_header.pack(fill="x", padx=14, pady=(8, 8))
+        self.lbl_actions_card = label(actions_header, self.t("actions_card"), 13, TEXT, True)
+        self.lbl_actions_card.pack(side="left")
+        self.btn_diagnose = button(
+            actions_header, self.t("diag_button"), self.check_icons, kind="soft", width=116, height=26
+        )
+        self.btn_diagnose.pack(side="right")
 
         self.btn_primary_action = button(
             self.action_card,
@@ -321,7 +338,7 @@ class SteamIconFixerApp:
         self.tabs_bar = panel(self.header, CARD)
         self.tabs_bar.pack(side="left", padx=(12, 0), pady=8)
         self.nav: dict[str, ctk.CTkButton] = {}
-        for key in ("repair", "create", "backups", "settings"):
+        for key in ("repair", "create", "settings"):
             active = self.page == key
             btn = button(
                 self.tabs_bar,
@@ -339,7 +356,7 @@ class SteamIconFixerApp:
         self.deck = panel(self.right_card, CARD)
         self.deck.pack(fill="both", expand=True, padx=2, pady=(0, 2))
         self.views = {
-            name: Page(self.deck, self.motion) for name in ("repair", "create", "backups", "settings")
+            name: Page(self.deck, self.motion) for name in ("repair", "create", "settings")
         }
         self.view.show()
         self.loading = panel(self.deck, CARD)
@@ -352,7 +369,7 @@ class SteamIconFixerApp:
         self.val_scope = status_row(self.stat_rows_box, self.t("stat_scope"), "—", MUTED)
 
     def _bind_shortcuts(self) -> None:
-        for idx, page in enumerate(("repair", "create", "backups", "settings"), start=1):
+        for idx, page in enumerate(("repair", "create", "settings"), start=1):
             self.root.bind(f"<Control-Key-{idx}>", lambda _e, p=page: self.navigate(p), add="+")
         self.root.bind("<F5>", lambda _e: self.reload(), add="+")
 
@@ -414,6 +431,7 @@ class SteamIconFixerApp:
                 self.scanned = False
 
     def _loading(self, title):
+        self.action_tip.hide()
         if not self.view.rendered and not self.notice:
             self.loading.place(x=0, y=0, relwidth=1, relheight=1)
             self.loading.tkraise()
@@ -476,6 +494,7 @@ class SteamIconFixerApp:
     def _run(self, title: str, work: Callable, done: Callable, *, writing=False) -> None:
         if self._running or self.page in self.reads:
             return
+        self.action_tip.hide()
         self._running, self.writing = True, writing
         self.notice = ""
         self._log(title)
@@ -521,7 +540,9 @@ class SteamIconFixerApp:
             event, data = self.events.get()
             if event == "progress":
                 current, total, name = data
-                key = "fixing" if self.page == "repair" else "creating"
+                key = "native_progress" if done in (self._cache_done, self._diagnosis_done) else (
+                    "fixing" if self.page == "repair" else "creating"
+                )
                 text = f"{current}/{total}  " + self.t(key, name=name)
                 self._log(text)
                 latest = text, current - 1, total
@@ -533,6 +554,9 @@ class SteamIconFixerApp:
                     widget.configure(state="normal")
             self.locked.clear()
             if event == "error":
+                if done == self._watch_done:
+                    self.options["watch"].set(False)
+                    self._set_watch(False)
                 message = f"{self.t('error')} · {data}"
                 self._notify(message[:180] + "…" if len(message) > 180 else message, True)
                 if len(message) > 180:
@@ -541,7 +565,7 @@ class SteamIconFixerApp:
                     self.draw()
             else:
                 done(data)
-                if not self.notice and self.page not in self.reads:
+                if not self._running and not self.notice and self.page not in self.reads:
                     self.feedback.clear()
             return
         if latest:
@@ -612,6 +636,7 @@ class SteamIconFixerApp:
     def navigate(self, page):
         if self._running or page == self.page or not self.service:
             return
+        self.action_tip.hide()
         previous = self.page
         self.rows.stop_scroll()
         if self.search_timer is not None:
@@ -628,7 +653,7 @@ class SteamIconFixerApp:
         self.root.focus_set()
         self.update_nav(previous)
         if page in self.reads:
-            key = {"create": "finding", "repair": "scanning", "backups": "working"}[page]
+            key = {"create": "finding", "repair": "scanning"}[page]
             self._loading(self.t(key))
             return
         self.loading.place_forget()
@@ -640,8 +665,6 @@ class SteamIconFixerApp:
             self.scan()
         elif page == "create" and self.service.steam_path and stale:
             self.find_games()
-        elif page == "backups" and stale:
-            self.load_backups()
         elif not self.view.rendered:
             self.draw()
         elif self.view.resume_rows:
@@ -660,8 +683,6 @@ class SteamIconFixerApp:
             self.scan(reuse=reuse)
         elif self.page == "create":
             self.find_games()
-        elif self.page == "backups":
-            self.load_backups()
         else:
             self.scan()
 
@@ -683,7 +704,7 @@ class SteamIconFixerApp:
                 border_color=TINT_EDGE if active else EDGE,
                 font=(FONT, 12, "bold" if active else "normal"),
             )
-        self.rescan.configure(text=self.t("reload" if self.page == "backups" else "rescan"))
+        self.rescan.configure(text=self.t("rescan"))
 
     def update_status_card(self) -> None:
         """Keep the fixed left StatusCard and primary action button synced with live state."""
@@ -740,26 +761,34 @@ class SteamIconFixerApp:
         if "repair" in self.nav:
             self.update_nav("repair")
 
-    def _on_primary_action(self) -> None:
+    def _reload_hint(self) -> str:
         if not self.service:
-            self.initialize()
-            return
-        if not self.scanned:
-            self.reload()
-            return
+            return self.t("tip_detect")
+        return self.t("tip_games" if self.page == "create" else "tip_scan")
+
+    def _primary_action(self) -> str:
+        if not self.service or not self.scanned:
+            return "reload"
         if not self.folders:
-            self.navigate("settings")
-            return
-        if not self.entries:
-            self.navigate("create")
-            return
-        broken = sum(e.needs_fix for e in self.entries)
-        if broken or self.options["force"].get():
+            return "settings"
+        if self.entries and self.options["force"].get():
+            return "force"
+        return "repair" if any(e.needs_fix for e in self.entries) else "create"
+
+    def _primary_hint(self) -> str:
+        action = self._primary_action()
+        return self._reload_hint() if action == "reload" else self.t(f"tip_{action}")
+
+    def _on_primary_action(self) -> None:
+        action = self._primary_action()
+        if action == "reload":
+            self.reload()
+        elif action in ("settings", "create"):
+            self.navigate(action)
+        else:
             if self.page != "repair":
                 self.navigate("repair")
             self.repair()
-        else:
-            self.navigate("create")
 
     # ------------------------------------------------------------------ Page Rendering
     def draw(self):
@@ -802,7 +831,6 @@ class SteamIconFixerApp:
         {
             "repair": self.repair_page,
             "create": self.create_page,
-            "backups": self.backup_page,
             "settings": self._build_settings,
         }[self.page]()
 
@@ -1083,14 +1111,16 @@ class SteamIconFixerApp:
         work = partial(self.service.repair_shortcuts, targets, force=force, **self.policy())
         self._run(self.t("repair_all"), work, self.batch_done, writing=True)
 
-    def batch_done(self, data):
-        results, snapshot = data
+    def batch_done(self, results):
         repair = self.page == "repair"
         completed = failed = 0
+        failed_names = []
         for r in results:
             item = r.shortcut if repair else r.game
             if not r.success:
                 failed += 1
+                if item.name not in failed_names:
+                    failed_names.append(item.name)
                 self._log(f"{item.name} ({item.appid}) · {r.message}")
             elif not repair or r.action == "repaired":
                 completed += 1
@@ -1098,17 +1128,16 @@ class SteamIconFixerApp:
                     self.repaired[item.path] = r.source
                 detail = self.t(f"source_{r.source.value}")
                 self._log(f"{item.name} ({item.appid}) · {detail}")
-        parts = [self.t("fixed" if repair else "created", n=completed)]
+        parts = []
         if failed:
-            parts.append(self.t("failed", n=failed))
+            names = ("、" if self.tr.lang == "zh" else ", ").join(failed_names)
+            parts.append(self.t("failed", n=failed, names=names))
             if not repair and any(r.access_denied for r in results):
                 parts.append(self.t("shortcut_denied"))
+        parts.append(self.t("fixed" if repair else "created", n=completed))
 
-        if snapshot:
-            self._log(self.t("backup_created", backup_id=snapshot.backup_id, count=len(snapshot.items)))
-            parts.append(self.t("saved"))
         self._notify("  ·  ".join(parts), bool(failed))
-        self._invalidate("repair", "create", "backups")
+        self._invalidate("repair", "create")
         if repair:
             self.issues_only = False
             self.scan()
@@ -1118,30 +1147,31 @@ class SteamIconFixerApp:
     # ------------------------------------------------------------------ View 2: Create Missing
     def find_games(self):
         self.games = []
-        self.total = 0
+        self.present.clear()
         if not self.service.steam_path:
             self.selected.clear()
             self.draw()
             return
         work = partial(
-            self.service.find_missing_shortcuts, self.destination, include_tools=self.options["tools"].get()
+            self.service.list_shortcut_status, self.destination,
+            include_tools=self.options["tools"].get(), include_public=self.destination == self.desktop,
         )
 
         def ready(data):
-            self.games, self.total = data
-            self.selected.intersection_update(g.appid for g in self.games)
-            summary = self.t("missing_games_summary", missing=len(self.games), total=self.total)
+            self.games, self.present = data
+            self.selected.intersection_update(g.appid for g in self.games if g.appid not in self.present)
+            summary = self.t("missing_games_summary", missing=len(self.games) - len(self.present), total=len(self.games))
             self._log(summary)
             self._push_recent(summary)
 
         self._read("create", self.t("finding"), work, ready)
 
     def choose_destination(self):
-        chosen = filedialog.askdirectory(parent=self.root, initialdir=self.destination)
+        chosen = filedialog.askdirectory(parent=self.root, initialdir=self.destination, mustexist=True)
         if chosen:
             self.destination = Path(chosen)
             self.games = []
-            self.total = 0
+            self.present.clear()
             self.selected.clear()
             self.reload()
 
@@ -1153,7 +1183,9 @@ class SteamIconFixerApp:
             return
         target = self.t("desktop") if self.destination == self.desktop else str(self.destination)
         self.save_path.configure(text=f"{self.t('destination')}: {target}")
-        self.game_count.configure(text=self.t("missing", n=len(self.games), total=self.total))
+        self.game_count.configure(text=self.t(
+            "game_counts", total=len(self.games), present=len(self.present), missing=len(self.games) - len(self.present)
+        ))
         self.game_rows()
 
     def _create_controls(self, top):
@@ -1279,7 +1311,8 @@ class SteamIconFixerApp:
             g for g in self.games
             if query in g.name.casefold() or query in g.manifest_name.casefold() or query in g.appid
         ]
-        empty = "no_match" if self.games else ("all_added" if self.total else "no_games")
+        self.selectable = {g.appid for g in self.filtered if g.appid not in self.present}
+        empty = "no_match" if self.games else "no_games"
         pages = max(1, (len(self.filtered) + PAGE_SIZE - 1) // PAGE_SIZE)
         self.game_index = min(max(index, 0), pages - 1)
         self.rows.stop_scroll()
@@ -1306,24 +1339,36 @@ class SteamIconFixerApp:
             if not self.game_group.winfo_manager():
                 self.game_group.pack(fill="x")
 
-        def show_game(idx, check, sep, game):
-            check.configure(text=game.name, command=partial(self.toggle_game, game.appid, check))
-            self._select(check, game.appid in self.selected)
+        def show_game(idx, game):
+            row, check, badge = self.game_slots[idx]
+            sep = self.game_dividers[idx]
+            exists = game.appid in self.present
+            check.configure(
+                text=game.name, state="disabled" if exists else "normal",
+                fg_color=GREEN if exists else ACCENT, checkmark_color=CARD,
+                command=partial(self.toggle_game, game.appid, check),
+            )
+            tk.Frame.configure(check, takefocus=0 if exists else 1)
+            self._select(check, exists or game.appid in self.selected)
+            if exists:
+                badge.pack(side="right", before=check, padx=(8, 0))
+            else:
+                badge.pack_forget()
             if sep is not None:
                 if idx > 0 and not sep.winfo_manager():
                     sep.pack(fill="x", padx=14)
                 elif idx == 0 and sep.winfo_manager():
                     sep.pack_forget()
-            if not check.winfo_manager():
-                check.pack(fill="x", padx=16, pady=11)
+            if not row.winfo_manager():
+                row.pack(fill="x", padx=16, pady=11)
 
-        for position, ((_, check), sep) in enumerate(zip(self.game_slots, self.game_dividers)):
+        for position, ((row, _, _), sep) in enumerate(zip(self.game_slots, self.game_dividers)):
             if position >= len(visible):
                 if sep is not None:
                     sep.pack_forget()
-                check.pack_forget()
+                row.pack_forget()
                 continue
-            show_game(position, check, sep, visible[position])
+            show_game(position, visible[position])
         self.update_selection()
 
         def fill_remaining():
@@ -1331,7 +1376,7 @@ class SteamIconFixerApp:
                 idx = len(self.game_slots)
                 game = visible[idx]
                 self.add_game_slot()
-                show_game(idx, self.game_slots[-1][1], self.game_dividers[-1], game)
+                show_game(idx, game)
                 yield True
 
         if len(self.game_slots) < len(visible):
@@ -1346,6 +1391,8 @@ class SteamIconFixerApp:
                 check.deselect()
 
     def toggle_game(self, appid, check):
+        if appid in self.present:
+            return
         if check.get():
             self.selected.add(appid)
         else:
@@ -1358,9 +1405,11 @@ class SteamIconFixerApp:
             if self.game_slots
             else None
         )
+        row = panel(self.game_group, CARD)
         check = ctk.CTkCheckBox(
-            self.game_group,
+            row,
             text="",
+            text_color_disabled=MUTED,
             checkbox_width=18,
             checkbox_height=18,
             corner_radius=4,
@@ -1370,7 +1419,9 @@ class SteamIconFixerApp:
             fg_color=ACCENT,
         )
         attach_focus_ring(check, idle_width=2, idle_color=CTRL_BORDER, activate=check.toggle)
-        self.game_slots.append((check, check))
+        check.pack(side="left", fill="x", expand=True)
+        badge = status_pill(row, self.t("shortcut_present"), broken=False, width=104)
+        self.game_slots.append((row, check, badge))
         self.game_dividers.append(sep)
 
     def update_selection(self):
@@ -1378,123 +1429,42 @@ class SteamIconFixerApp:
             text=self.t("add_selected", n=len(self.selected)),
             state="normal" if self.selected else "disabled",
         )
-        self.all_selected = bool(self.filtered) and all(g.appid in self.selected for g in self.filtered)
+        self.all_selected = bool(self.selectable) and self.selectable <= self.selected
         self.select_button.configure(
             text=self.t("select_none" if self.all_selected else "select_all"),
-            state="normal" if self.filtered else "disabled",
+            state="normal" if self.selectable else "disabled",
         )
 
     def toggle_all(self):
-        visible = {g.appid for g in self.filtered}
         if self.all_selected:
-            self.selected.difference_update(visible)
+            self.selected.difference_update(self.selectable)
         else:
-            self.selected.update(visible)
-        for row, check in self.game_slots:
-            if row.winfo_manager():
+            self.selected.update(self.selectable)
+        for row, check, _ in self.game_slots:
+            if row.winfo_manager() and check.cget("state") == "normal":
                 self._select(check, not self.all_selected)
         self.update_selection()
 
     def create_selected(self):
-        games = [g for g in self.games if g.appid in self.selected]
-        if games:
-            work = partial(
-                self.service.create_missing_shortcuts, games, self.destination,
-                request_access=sys.platform == "win32", **self.policy(),
-            )
-            self._run(self.t("create"), work, self.batch_done, writing=True)
-
-    # ------------------------------------------------------------------ View 3: Restore Points
-    def load_backups(self):
-        def ready(data):
-            self.snapshots = data
-
-        self._read("backups", self.t("working"), self.service.list_backups, ready)
-
-    def _backups_footer(self, footer) -> None:
-        button(
-            footer,
-            self.t("open_folder"),
-            self.open_backups,
-            glyph="folder",
-            kind="normal",
-            width=156,
-            height=28,
-        ).pack(side="left", padx=14, pady=9)
-
-    def backup_page(self):
-        self._list(self.snapshots, self.backup_row, self.t("no_backups"), footer_builder=self._backups_footer)
-
-    def backup_row(self, row, snapshot):
-        stamp = snapshot.created_at.replace("T", " ")
-        stamp = stamp.replace(datetime.now().date().isoformat(), self.t("today"))
-        label(row, "", image=icon("backups", BLUE, 18), width=22).pack(side="left", padx=(14, 12), pady=14)
-        button(
-            row, self.t("delete"), partial(self.modify_backup, snapshot, True), kind="danger", width=66, height=28
-        ).pack(side="right", padx=(6, 14))
-        button(
-            row, self.t("restore"), partial(self.modify_backup, snapshot, False), kind="soft", width=84, height=28
-        ).pack(side="right")
-        info = panel(row)
-        info.pack(side="left", fill="x", expand=True)
-        label(
-            info,
-            self.t("backup_create" if snapshot.action == "create" else "backup_fix", n=len(snapshot.items)),
-            13,
-            TEXT,
-            True,
-        ).pack(fill="x")
-        label(info, stamp, 11, MUTED).pack(fill="x", pady=(2, 0))
-
-    def modify_backup(self, snapshot, delete):
-        key = (
-            "delete_confirm"
-            if delete
-            else ("restore_create" if snapshot.action == "create" else "restore_fix")
-        )
-        title = self.t("delete" if delete else "restore")
-        description = self.t(key, time=snapshot.created_at.replace("T", " "), n=len(snapshot.items))
-        files = [Path(item.original_path).name for item in snapshot.items[:5]]
-        if len(snapshot.items) > 5:
-            files.append("…")
-        if not messagebox.askyesno(
-            title, description + "\n\n" + "\n".join(files), parent=self.root, default="no"
-        ):
+        games = [g for g in self.games if g.appid in self.selected and g.appid not in self.present]
+        if not games:
             return
-        if delete:
-            work = partial(self.service.delete_backup, snapshot.backup_id)
-        else:
-            work = partial(
-                self.service.restore_backup,
-                snapshot.backup_id,
-                auto_refresh=self.options["auto_refresh"].get(),
+        destination, policy = self.destination, self.policy()
+        include_public = destination == self.desktop
+
+        def work():
+            # Steam may have added a shortcut since the list was displayed.
+            current = self.service.shortcut_ids(destination, include_public=include_public)
+            pending = [game for game in games if game.appid not in current]
+            if not pending:
+                return []
+            return self.service.create_missing_shortcuts(
+                pending, destination, request_access=sys.platform == "win32", **policy,
             )
 
-        def finished(result):
-            if delete:
-                self._notify(self.t("deleted" if result else "error"), not result)
-            else:
-                self._notify(self.t("restored", restored=result[0], removed=result[1]))
-                self.repaired.clear()
-                self._invalidate("repair", "create")
-                self.games = []
-                self.selected.clear()
-            self.load_backups()
+        self._run(self.t("create"), work, self.batch_done, writing=True)
 
-        self._run(title, work, finished, writing=True)
-
-    def open_backups(self):
-        def ready(opened):
-            if not opened:
-                self._notify(self.t("open_failed"), True)
-
-        self._run(
-            self.t("working"),
-            partial(open_folder_in_explorer, self.service.backup_manager.backup_root),
-            ready,
-        )
-
-    # ------------------------------------------------------------------ View 4: Settings
+    # ------------------------------------------------------------------ View 3: Settings
     def _update_settings_summary(self):
         language = "简体中文" if self.tr.lang == "zh" else "English"
         self.settings_summary.set(f"{self._theme_btn_text()}  ·  {self.t('language')}: {language}")
@@ -1513,7 +1483,7 @@ class SteamIconFixerApp:
 
     def _reset_all_settings(self) -> None:
         self._set_theme(DEFAULT_THEME)
-        for key in ("recursive", "force", "tools", "animations"):
+        for key in ("recursive", "force", "tools", "animations", "watch"):
             self.options[key].set(False)
             self.option_changed(key)
         for key in ("online", "auto_refresh"):
@@ -1549,6 +1519,25 @@ class SteamIconFixerApp:
             info.pack(side="left", fill="x", expand=True)
             label(info, t(key), 13, TEXT).pack(fill="x")
             label(info, t(desc_key), 11, MUTED).pack(fill="x", pady=(1, 0))
+
+        one_time = section("one_time")
+        for idx, (title, detail, action, callback) in enumerate((
+            ("diag_title", "diag_desc", "diag_button", self.check_icons),
+            ("native_cache", "native_desc", "inspect_cache", self.check_cache),
+            ("hosts_undo", "hosts_undo_desc", "hosts_restore", self.restore_hosts),
+        )):
+            if idx:
+                divider(one_time, padx=14)
+            row = panel(one_time)
+            row.pack(fill="x", padx=14, pady=10)
+            button(row, t(action), callback, width=112, height=30, kind="normal" if idx else "soft").pack(
+                side="right", padx=(10, 0)
+            )
+            info = panel(row)
+            info.pack(side="left", fill="x", expand=True)
+            label(info, t(title), 13, TEXT).pack(fill="x")
+            label(info, t(detail), 11, MUTED, wraplength=338, justify="left").pack(fill="x", pady=(2, 0))
+            yield True
 
         # Group 1: Steam & scan folders (Stable)
         steam_box = section("section_steam")
@@ -1600,6 +1589,8 @@ class SteamIconFixerApp:
         switch_row(policy, "online", "online_desc", first=True)
         yield True
         switch_row(policy, "auto_refresh", "auto_refresh_desc")
+        yield True
+        switch_row(policy, "watch", "watch_desc")
         yield True
 
         # Group 3: Advanced & Maintenance
@@ -1662,6 +1653,7 @@ class SteamIconFixerApp:
 
     # ------------------------------------------------------------------ Actions & Options
     def set_language(self, value):
+        self.action_tip.hide()
         self.tr.set_lang("zh" if value == "简体中文" else "en")
         self.motion.finish()
         self.feedback.clear()
@@ -1678,6 +1670,7 @@ class SteamIconFixerApp:
         self.lbl_actions_card.configure(text=self.t("actions_card"))
         self.lbl_recent_card.configure(text=self.t("recent_card"))
         self.btn_refresh_desktop.configure(text=self.t("refresh"))
+        self.btn_diagnose.configure(text=self.t("diag_button"))
         self._build_status_rows()
         self.update_status_card()
         self.update_nav()
@@ -1700,7 +1693,7 @@ class SteamIconFixerApp:
 
         def ready(detected):
             self.games = []
-            self.total = 0
+            self.present.clear()
             self.selected.clear()
             if not detected:
                 self._notify(self.t("steam_help"), True)
@@ -1733,7 +1726,9 @@ class SteamIconFixerApp:
         self.draw()
 
     def option_changed(self, key):
-        if key == "recursive":
+        if key == "watch":
+            self._set_watch(self.options[key].get())
+        elif key == "recursive":
             self._invalidate("repair")
         elif key == "force":
             self.views["repair"].rendered = False
@@ -1744,6 +1739,210 @@ class SteamIconFixerApp:
             self.motion.enabled = self.options[key].get()
             if not self.motion.enabled:
                 self.motion.finish()
+
+    def _confirm_maintenance(self, title, message):
+        self.confirming = True
+        try:
+            return messagebox.askyesno(self.t(title), message, default="no", parent=self.root)
+        finally:
+            self.confirming = False
+
+    def check_cache(self):
+        if not self.service.steam_path:
+            self._notify(self.t("steam_help"), True)
+            return
+        self._run(self.t("native_cache"), partial(inspect_cache, self.service), self._cache_ready)
+
+    def _cache_ready(self, plan):
+        summary = self.t("native_count", ok=plan.healthy, need=len(plan.pending),
+                         errors=len(plan.errors), unknown=plan.unidentified)
+        self._log(summary)
+        if not plan.pending:
+            for error in plan.errors:
+                self._log(error)
+            self._notify(summary, bool(plan.errors))
+            messagebox.showinfo(self.t("native_cache"), summary, parent=self.root)
+            return
+        online = self.options["online"].get()
+        prompt = "\n\n".join((summary, self.t("native_online" if online else "native_offline"),
+                              self.t("native_confirm", path=plan.directory)))
+        if self._confirm_maintenance("native_cache", prompt):
+            work = partial(fill_cache, plan, allow_online=online, progress=self._progress,
+                           auto_refresh=self.options["auto_refresh"].get())
+            self._run(self.t("native_cache"), work, self._cache_done, writing=True)
+
+    def _cache_done(self, result):
+        for path in result.backups:
+            self._log(str(path))
+        for error in result.errors:
+            self._log(error)
+        if result.saved:
+            self._invalidate("repair")
+        self._notify(self.t("native_done", saved=result.saved, failed=len(result.errors),
+                            backups=len(result.backups)), bool(result.errors))
+
+    def check_icons(self):
+        if not self.service.steam_path:
+            self._notify(self.t("steam_help"), True)
+            return
+        work = partial(diagnose, self.service, self.folders.copy(),
+                       recursive=self.options["recursive"].get(), online=self.options["online"].get())
+        self._run(self.t("diag_running"), work, self._diagnosis_ready)
+
+    def _download_report(self, network, online):
+        if not online:
+            return self.t("diag_offline")
+        if not network:
+            return self.t("diag_no_sample")
+        for host, ok in network.items():
+            self._log(f"{host} · {'ICO OK' if ok else 'ICO unavailable'}")
+        return self.t("diag_samples", passed=sum(network.values()), total=len(network))
+
+    def _diagnosis_ready(self, plan):
+        cache = plan.cache
+        lines = [
+            self.t("diag_writable" if plan.writable else "diag_read_only"),
+            self.t("diag_files", missing=len(cache.pending) - cache.damaged, bad=cache.damaged),
+            self.t("diag_links", broken=plan.broken, dependent=len(plan.targets) - plan.broken),
+            self._download_report(plan.network, plan.online),
+        ]
+        if plan.network and not all(plan.network.values()):
+            lines.append(self.t("diag_unverified"))
+        if cache.unidentified:
+            lines.append(self.t("diag_unknown", n=cache.unidentified))
+        errors = plan.errors + cache.errors
+        if errors:
+            lines.append(self.t("diag_errors", n=len(errors)))
+        domains = "\n".join(plan.hosts.domains) if plan.hosts else ""
+        if domains:
+            lines.append(self.t("diag_hosts", domains=domains))
+        for line in lines + errors:
+            self._log(line)
+        report = "\n".join(lines)
+        if not (domains or plan.originals or (cache.pending and plan.writable)):
+            if self.options["auto_refresh"].get():
+                if self._confirm_maintenance("diag_title", report + "\n\n" + self.t("diag_refresh")):
+                    self.refresh()
+            else:
+                messagebox.showinfo(self.t("diag_title"), report + "\n\n" + self.t("diag_clean"), parent=self.root)
+            return
+        if not self._confirm_maintenance("diag_title", report + "\n\n" + self.t("diag_confirm")):
+            return
+        approved = bool(domains) and self._confirm_maintenance(
+            "diag_title", self.t("hosts_confirm", domains=domains)
+        )
+        work = partial(repair_diagnosis, self.service, plan, fix_hosts=approved,
+                       auto_refresh=self.options["auto_refresh"].get(), progress=self._progress)
+        self._run(self.t("diag_button"), work, self._diagnosis_done, writing=True)
+
+    def _diagnosis_done(self, result):
+        summary = self.t("diag_result", saved=result.saved, repaired=result.repaired, total=result.total)
+        issues = [self.t(key) for key in result.warnings]
+        if result.errors:
+            issues.append(self.t("diag_errors", n=len(result.errors)))
+        if result.network and not all(result.network.values()):
+            issues.append(self.t("diag_unverified"))
+        lines = [summary, self._download_report(result.network, result.online)]
+        if result.host_backup:
+            lines.append(self.t("hosts_done", n=result.host_count, path=result.host_backup))
+        for line in result.notes + result.errors + issues + lines[1:]:
+            self._log(line)
+        self._notify(summary, bool(issues))
+        messagebox.showinfo(self.t("diag_title"), "\n\n".join(lines + issues + [self.t("diag_note")]),
+                            parent=self.root)
+        self._invalidate("repair")
+        if self.page == "repair":
+            self.scan()
+
+    def restore_hosts(self):
+        self._run(self.t("hosts_restore"), inspect_hosts_restore, self._restore_hosts_ready)
+
+    def _restore_hosts_ready(self, plan):
+        title = "hosts_restore"
+        if not plan.domains:
+            message = self.t("hosts_no_backup")
+            self._notify(message)
+            messagebox.showinfo(self.t(title), message, parent=self.root)
+            return
+        prompt = self.t("hosts_restore_confirm", domains="\n".join(plan.domains))
+        if not self._confirm_maintenance(title, prompt):
+            return
+        admin, changed = self.t("hosts_admin"), self.t("hosts_changed")
+
+        def work():
+            try:
+                return apply_confirmed_hosts(plan)
+            except PermissionError:
+                raise RuntimeError(admin) from None
+            except FileExistsError:
+                raise RuntimeError(changed) from None
+
+        def done(backup):
+            message = self.t("hosts_restored", n=len(plan.domains), path=backup)
+            self._notify(message)
+            messagebox.showinfo(self.t(title), message, parent=self.root)
+
+        self._run(self.t(title), work, done, writing=True)
+
+    def _set_watch(self, enabled):
+        self.reads.pop("watch", None)
+        if self.watch_timer is not None:
+            self.root.after_cancel(self.watch_timer)
+            self.watch_timer = None
+        self.watch = DesktopWatch(self.desktop) if enabled else None
+        if enabled:
+            self._submit("watch", self.watch.poll, self._watch_ready)
+
+    def _watch_tick(self):
+        self.watch_timer = None
+        if self.watch is None:
+            return
+        if self.confirming or self.busy or self.reads:
+            self.watch_timer = self.root.after(POLL_MS, self._watch_tick)
+            return
+        self._submit("watch", self.watch.poll, self._watch_ready)
+
+    def _watch_ready(self, ok, entries):
+        if not ok:
+            self.options["watch"].set(False)
+            self._set_watch(False)
+            self._notify(self.t("watch_stopped") + " · " + entries, True)
+            return
+        self.watch_timer = self.root.after(POLL_MS, self._watch_tick)
+        if not entries or self.confirming or self.busy or self.reads:
+            return
+        # Serialize automatic repairs with manual writes. Never inherit force mode.
+        work = partial(
+            self.service.repair_shortcuts, entries, before_write=self.watch.unchanged,
+            allow_online=self.options["online"].get(),
+            auto_refresh=self.options["auto_refresh"].get(),
+        )
+        self._run(self.t("watch"), work, self._watch_done, writing=True)
+
+    def _watch_done(self, results):
+        messages = []
+        failed = False
+        for result in results:
+            retry = self.watch.complete(result)
+            if result.action == "skipped":
+                continue
+            item = result.shortcut
+            if result.success:
+                self.repaired[item.path] = result.source
+                key = "watch_fixed"
+            else:
+                self._log(f"{item.name} ({item.appid}) · {result.message}")
+                key = "watch_retry" if retry else "watch_failed"
+                failed = True
+            messages.append(self.t(key, name=item.name))
+        if not messages:
+            return
+        self._notify(" · ".join(messages), failed)
+        self._invalidate("repair", "create")
+        if self.page == "repair":
+            self.scan()
+        elif self.page == "create":
+            self.find_games()
 
     def refresh(self, deep=False):
         if self._running or self.page in self.reads or "desktop" in self.reads:
@@ -1785,10 +1984,11 @@ def launch_gui(
     *,
     lang: str | None = None,
     steam_path: Path | str | None = None,
-    backup_root: Path | None = None,
 ) -> int:
     """Launch the Win11 desktop tool GUI with CustomTkinter per-monitor DPI scaling."""
+    if sys.platform == "win32":
+        ctk.ThemeManager.theme["CTkFont"]["family"] = FONT
     root = ctk.CTk()
-    SteamIconFixerApp(root, lang=lang, steam_path=steam_path, backup_root=backup_root)
+    SteamIconFixerApp(root, lang=lang, steam_path=steam_path)
     root.mainloop()
     return 0

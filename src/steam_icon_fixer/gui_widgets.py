@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tkinter as tk
+from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 
@@ -106,13 +107,10 @@ def _glyph(name: str, color: str, size: int) -> Image.Image:
         line(12, 17.5, 12, 20.5)
         line(8.5, 10.5, 15.5, 10.5)
         line(12, 7, 12, 14)
-    elif name in ("backups", "rescan"):
+    elif name == "rescan":
         d.arc(xy(3, 3, 21, 21), start=212, end=510, fill=color, width=round(1.8 * scale))
         line(3, 4, 3, 9, 8, 9)
-        if name == "backups":
-            line(12, 7, 12, 12, 16, 14.5)
-        else:
-            line(16, 15, 21, 15, 21, 20)
+        line(16, 15, 21, 15, 21, 20)
     elif name == "settings":
         for y, x in ((6, 9), (12, 15.5), (18, 8)):
             line(3, y, x - 2.5, y)
@@ -206,6 +204,67 @@ def label(
         height=height,
         **kw,
     )
+
+
+class ActionTip:
+    """One delayed, non-focusable hint next to the quick actions card."""
+
+    DELAY_MS = 350
+
+    def __init__(self, card, hints: dict[ctk.CTkButton, Callable[[], str]]):
+        self.card = card
+        self.hints = hints
+        self.active = None
+        self.timer = None
+        self.leaving = None
+        root = card.winfo_toplevel()
+        self.bubble = ctk.CTkLabel(
+            root, text="", height=0, fg_color=TEXT, text_color=CARD,
+            font=(FONT, 12), corner_radius=R_CTRL, wraplength=280,
+            padx=9, pady=7, justify="left", takefocus=0,
+        )
+        for btn in hints:
+            btn.bind("<Enter>", lambda _, b=btn: self._enter(b), add="+")
+            btn.bind("<Leave>", lambda _, b=btn: self._leave(b), add="+")
+        root.bind("<ButtonPress>", self.hide, add="+")
+        root.bind("<Escape>", self.hide, add="+")
+        root.bind("<FocusOut>", self.hide, add="+")
+        tk.Misc.bind(card, "<Unmap>", self.hide, add="+")
+
+    def _enter(self, btn):
+        if self.leaving is not None:
+            self.card.after_cancel(self.leaving)
+            self.leaving = None
+        if self.active is btn:
+            return
+        self.hide()
+        if btn.cget("state") == "normal":
+            self.active = btn
+            self.timer = self.card.after(self.DELAY_MS, self._show)
+
+    def _leave(self, btn):
+        # The button background and its text are separate Tk widgets.
+        if self.active is btn and self.leaving is None:
+            self.leaving = self.card.after_idle(self.hide)
+
+    def _show(self):
+        self.timer = None
+        btn = self.active
+        if not btn or not btn.winfo_ismapped() or btn.cget("state") != "normal":
+            self.hide()
+            return
+        self.bubble.configure(text=self.hints[btn]())
+        center = btn.winfo_rooty() - self.card.winfo_rooty() + btn.winfo_height() / 2
+        self.bubble.place(in_=self.card, relx=1, x=8, rely=center / self.card.winfo_height(), anchor="w")
+        self.bubble.lift()
+
+    def hide(self, _event=None):
+        for timer in (self.timer, self.leaving):
+            if timer is not None:
+                self.card.after_cancel(timer)
+        if self.active is not None:
+            self.bubble.place_forget()
+        self.timer = self.leaving = self.active = None
 
 
 def attach_focus_ring(

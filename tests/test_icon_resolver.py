@@ -64,6 +64,22 @@ def test_local_official_clienticon_ico_is_used(tmp_path: Path) -> None:
     assert source == IconSource.STEAM_GAMES_CACHE
 
 
+def test_local_valid_ico_is_used_when_steam_reuses_an_asset_identifier(tmp_path: Path) -> None:
+    steam = tmp_path / "Steam"
+    ico = _make_ico_bytes()
+    digest = "a" * 40
+    assert _digest(ico) != digest
+    ico_path = steam / "steam" / "games" / f"{digest}.ico"
+    ico_path.parent.mkdir(parents=True)
+    ico_path.write_bytes(ico)
+
+    def unexpected_fetch(*_args):
+        pytest.fail("online fetch must not run when the official clienticon ICO exists locally")
+
+    resolver = _resolver(steam, digest, allow_online=True, fetcher=unexpected_fetch)
+    assert resolver.resolve(APPID) == (ico_path, 0, IconSource.STEAM_GAMES_CACHE)
+
+
 def test_missing_clienticon_returns_none_even_with_library_art(tmp_path: Path) -> None:
     steam = tmp_path / "Steam"
     cache = steam / "appcache" / "librarycache"
@@ -88,7 +104,7 @@ def test_library_sidecar_icons_are_ignored(tmp_path: Path) -> None:
     (cache / "librarycache" / "730_icon.jpg").write_bytes(_make_jpg_bytes())
     ico = _make_ico_bytes()
     digest = _digest(ico)
-    # Wrong hash, non-ICO bytes in the expected official location: rejected.
+    # Even in the expected official location, non-ICO bytes are rejected.
     official = steam / "steam" / "games" / f"{digest}.ico"
     official.parent.mkdir(parents=True)
     official.write_bytes(_make_jpg_bytes())
@@ -97,7 +113,7 @@ def test_library_sidecar_icons_are_ignored(tmp_path: Path) -> None:
 
 def test_downloads_official_ico_from_steam_cdn(tmp_path: Path) -> None:
     steam = tmp_path / "Steam"
-    steam.mkdir()
+    (steam / "steam" / "games").mkdir(parents=True)
     ico = _make_ico_bytes()
     digest = _digest(ico)
     calls: list[str] = []
@@ -116,14 +132,14 @@ def test_downloads_official_ico_from_steam_cdn(tmp_path: Path) -> None:
     assert path.read_bytes() == ico
     assert is_valid_ico_bytes(path.read_bytes())
     assert calls == [_cdn_url("cdn.cloudflare.steamstatic.com", digest)]
-    # The verified result is cached per digest for the resolver's lifetime.
+    # The accepted result is cached per digest for the resolver's lifetime.
     assert resolver.resolve(APPID) == (path, 0, IconSource.STEAM_CDN)
     assert len(calls) == 1
 
 
-def test_cdn_host_failover_and_wrong_digest_is_rejected(tmp_path: Path) -> None:
+def test_cdn_failover_accepts_valid_ico_with_updated_content(tmp_path: Path) -> None:
     steam = tmp_path / "Steam"
-    steam.mkdir()
+    (steam / "steam" / "games").mkdir(parents=True)
     ico = _make_ico_bytes()
     other_ico = _make_ico_bytes((10, 20, 30, 255))
     digest = _digest(ico)
@@ -134,33 +150,31 @@ def test_cdn_host_failover_and_wrong_digest_is_rejected(tmp_path: Path) -> None:
         if "cdn.cloudflare.steamstatic.com" in url:
             raise OSError("timed out")
         if "media.steampowered.com" in url:
-            return other_ico  # valid ICO but SHA-1 does not match the clienticon
-        if "shared.fastly.steamstatic.com" in url:
-            return ico
+            # Steam may update an ICO without changing its AppInfo asset identifier.
+            # The valid, differently hashed artwork from the official host is usable.
+            return other_ico
         return None
 
     resolver = _resolver(steam, digest, allow_online=True, fetcher=fake_fetch)
     path, _, source = resolver.resolve(APPID)
     assert source == IconSource.STEAM_CDN
     assert path == steam / "steam" / "games" / f"{digest}.ico"
-    assert path.read_bytes() == ico
+    assert path.read_bytes() == other_ico
     assert calls == [
         _cdn_url("cdn.cloudflare.steamstatic.com", digest),
         _cdn_url("media.steampowered.com", digest),
-        _cdn_url("shared.fastly.steamstatic.com", digest),
     ]
 
 
-def test_wrong_digest_from_every_host_returns_none_without_writing(tmp_path: Path) -> None:
+def test_invalid_ico_from_every_host_returns_none_without_writing(tmp_path: Path) -> None:
     steam = tmp_path / "Steam"
     steam.mkdir()
     expected_digest = "a" * 40
-    other_ico = _make_ico_bytes()
     calls: list[str] = []
 
     def fake_fetch(url: str, _timeout: float) -> bytes | None:
         calls.append(url)
-        return other_ico
+        return _make_jpg_bytes()
 
     resolver = _resolver(steam, expected_digest, allow_online=True, fetcher=fake_fetch)
     assert resolver.resolve(APPID) == (None, 0, IconSource.NONE)
@@ -204,7 +218,7 @@ def test_existing_modified_ico_is_preserved_and_official_copy_kept(tmp_path: Pat
     assert path.read_bytes() == ico
     assert existing.read_bytes() == b"user-modified icon bytes"
 
-    # Later offline runs reuse the verified original copy instead of the modified file.
+    # Later offline runs reuse the saved original copy instead of the modified file.
     offline = _resolver(steam, digest, allow_online=False)
     assert offline.resolve(APPID) == (path, 0, IconSource.STEAM_GAMES_CACHE)
 
@@ -236,20 +250,11 @@ def test_conversion_preserves_alpha_and_rejects_truncated_png(tmp_path):
 
 
 def _deny_probe_writes(monkeypatch, directory: Path) -> None:
-    """Make the resolver's own write probe fail like Windows ACL denial does."""
-    from steam_icon_fixer import icon_resolver as resolver_module
-
-    real_open = os.open
-
-    def fake_open(path, flags, mode=0o777, *, dir_fd=None):
-        if Path(path).parent == directory:
-            raise PermissionError(13, "Permission denied", str(path))
-        return real_open(path, flags, mode, dir_fd=dir_fd)
-
-    monkeypatch.setattr(resolver_module.os, "open", fake_open)
+    check = icon_resolver._directory_is_writable
+    monkeypatch.setattr(icon_resolver, "_directory_is_writable", lambda p: p != directory and check(p))
 
 
-def test_permission_denied_probe_falls_back_without_tempfile_hang(tmp_path, monkeypatch):
+def test_permission_denied_probe_stops_without_tempfile_hang(tmp_path, monkeypatch):
     steam = tmp_path / "Steam"
     games_dir = steam / "steam" / "games"
     games_dir.mkdir(parents=True)
@@ -262,22 +267,20 @@ def test_permission_denied_probe_falls_back_without_tempfile_hang(tmp_path, monk
 
     resolver = _resolver(steam, "a" * 40, allow_online=False)
     output = resolver._get_output_dir()
-    assert output == fallback_root / "SteamIconFixer" / "icons"
+    assert output is None and not fallback_root.exists()
     assert list(games_dir.iterdir()) == []
 
 
 def test_unwritable_steam_games_dir_is_not_cached_as_output_dir(tmp_path, monkeypatch):
-    from steam_icon_fixer.icon_resolver import _directory_is_writable
-
     locked = tmp_path / "locked"
     locked.mkdir()
     _deny_probe_writes(monkeypatch, locked)
-    assert _directory_is_writable(locked) is False
-    assert _directory_is_writable(tmp_path) is True
+    assert icon_resolver._directory_is_writable(locked) is False
+    assert icon_resolver._directory_is_writable(tmp_path) is True
     assert sorted(p.name for p in tmp_path.iterdir()) == ["locked"]
 
 
-def test_download_falls_back_to_local_app_data_when_steam_dir_is_read_only(tmp_path, monkeypatch):
+def test_download_skips_local_app_data_when_steam_dir_is_read_only(tmp_path, monkeypatch):
     steam = tmp_path / "Steam"
     games_dir = steam / "steam" / "games"
     games_dir.mkdir(parents=True)
@@ -289,11 +292,8 @@ def test_download_falls_back_to_local_app_data_when_steam_dir_is_read_only(tmp_p
     fetcher = lambda url, _timeout: ico if url == _cdn_url("cdn.cloudflare.steamstatic.com", digest) else None
 
     resolver = _resolver(steam, digest, allow_online=True, fetcher=fetcher)
-    path, index, source = resolver.resolve(APPID)
-    assert source == IconSource.STEAM_CDN
-    assert index == 0
-    assert path == fallback_root / "SteamIconFixer" / "icons" / f"{digest}.ico"
-    assert path.read_bytes() == ico
+    assert resolver.resolve(APPID) == (None, 0, IconSource.NONE)
+    assert resolver.last_error == "save_failed" and not fallback_root.exists()
 
 
 def test_fully_unwritable_icon_dirs_fail_gracefully(tmp_path, monkeypatch):
@@ -316,7 +316,7 @@ def test_fully_unwritable_icon_dirs_fail_gracefully(tmp_path, monkeypatch):
     assert resolver.last_error == "save_failed"
 
 
-def test_download_falls_back_to_portable_dir_when_app_data_is_unwritable(tmp_path, monkeypatch):
+def test_download_skips_portable_dir_when_app_data_is_unwritable(tmp_path, monkeypatch):
     from steam_icon_fixer import icon_resolver as resolver_module
 
     steam = tmp_path / "Steam"
@@ -333,13 +333,8 @@ def test_download_falls_back_to_portable_dir_when_app_data_is_unwritable(tmp_pat
     fetcher = lambda url, _timeout: ico if url == _cdn_url("cdn.cloudflare.steamstatic.com", digest) else None
 
     resolver = _resolver(steam, digest, allow_online=True, fetcher=fetcher)
-    path, index, source = resolver.resolve(APPID)
-    assert (path, index, source) == (portable / f"{digest}.ico", 0, IconSource.STEAM_CDN)
-    assert path.read_bytes() == ico
-
-    # Later offline runs reuse the verified copy saved in the portable folder.
-    offline = _resolver(steam, digest, allow_online=False)
-    assert offline.resolve(APPID) == (path, 0, IconSource.STEAM_GAMES_CACHE)
+    assert resolver.resolve(APPID) == (None, 0, IconSource.NONE)
+    assert resolver.last_error == "save_failed" and not portable.exists()
 
 
 def test_repeated_resolve_keeps_the_cached_failure_reason(tmp_path: Path) -> None:
@@ -392,3 +387,38 @@ def test_default_http_fetch_delegates_to_winhttp_with_timeout(monkeypatch) -> No
     # URL and redirect policy is enforced by the WinHTTP client module.
     assert not icon_resolver._is_official_icon_url("https://evil.example/icon.ico")
     assert not icon_resolver._is_official_icon_url("http://cdn.cloudflare.steamstatic.com/icon.ico")
+
+
+def test_legacy_cache_is_read_only_and_never_linked(tmp_path, monkeypatch):
+    steam = tmp_path / "Steam"
+    steam.mkdir()
+    native = steam / "steam" / "games"
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    ico = _make_ico_bytes()
+    digest = _digest(ico)
+    legacy = tmp_path / "SteamIconFixer" / "icons" / f"{digest}.ico"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(ico)
+    before = set(tmp_path.rglob("*"))
+    resolver = _resolver(steam, digest, allow_online=False)
+    assert resolver.resolve(APPID) == (None, 0, IconSource.NONE)
+    assert resolver.last_error == "save_failed"
+    assert set(tmp_path.rglob("*")) == before
+
+    native.mkdir(parents=True)
+    resolver = _resolver(steam, digest, allow_online=False)
+    expected = native / legacy.name
+    assert resolver.resolve(APPID) == (expected, 0, IconSource.STEAM_GAMES_CACHE)
+    assert expected.read_bytes() == legacy.read_bytes() == ico
+    assert list(native.iterdir()) == [expected]
+
+
+def test_directory_check_never_creates_a_probe_file(tmp_path, monkeypatch):
+    directory = tmp_path / "Steam"
+    directory.mkdir()
+    with monkeypatch.context() as guard:
+        guard.setattr(os, "open", lambda *a, **kw: pytest.fail("probe tried to create a file"))
+        assert icon_resolver._directory_is_writable(directory)
+        assert not icon_resolver._directory_is_writable(directory / "missing")
+    assert not list(directory.iterdir())

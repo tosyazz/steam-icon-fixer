@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -133,45 +133,4 @@ class CreateShortcutResult:
             "source": self.source.value,
             "icon_file": self.icon_file,
             "message": self.message,
-        }
-
-
-@dataclass(slots=True)
-class BackupItem:
-    """A single file entry recorded inside a backup snapshot."""
-
-    original_path: str
-    operation: str  # "modified" or "created"
-    backup_relpath: str | None = None
-    created_sha256: str | None = None
-    created_mtime_ns: int | None = None
-
-
-@dataclass(slots=True)
-class BackupSnapshot:
-    """Metadata for a timestamped backup session."""
-
-    backup_id: str
-    created_at: str
-    action: str  # "fix" or "create"
-    snapshot_dir: Path
-    items: list[BackupItem] = field(default_factory=list)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "backup_id": self.backup_id,
-            "created_at": self.created_at,
-            "action": self.action,
-            "item_count": len(self.items),
-            "snapshot_dir": str(self.snapshot_dir),
-            "items": [
-                {
-                    "original_path": item.original_path,
-                    "operation": item.operation,
-                    "backup_relpath": item.backup_relpath,
-                    "created_sha256": item.created_sha256,
-                    "created_mtime_ns": item.created_mtime_ns,
-                }
-                for item in self.items
-            ],
         }

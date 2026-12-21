@@ -21,7 +21,6 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"SteamIconFixer {__version__}")
     parser.add_argument("--lang", choices=("en", "zh"), default=None, help="Output language (en/zh)")
     parser.add_argument("--steam-path", type=Path, default=None, help="Override Steam installation path")
-    parser.add_argument("--backup-dir", type=Path, default=None, help="Override backup storage folder")
 
     sub = parser.add_subparsers(dest="command")
 
@@ -61,20 +60,6 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_create.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
-    # backups
-    p_backups = sub.add_parser("backups", help="List, restore, or delete backup snapshots")
-    b_sub = p_backups.add_subparsers(dest="backup_cmd", required=True)
-
-    p_b_list = b_sub.add_parser("list", help="List available backup snapshots")
-    p_b_list.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
-
-    p_b_restore = b_sub.add_parser("restore", help="Restore a backup snapshot by ID")
-    p_b_restore.add_argument("backup_id", help="Snapshot ID to restore")
-    p_b_restore.add_argument("--no-refresh", action="store_true", help="Skip Windows icon cache refresh")
-
-    p_b_delete = b_sub.add_parser("delete", help="Delete a backup snapshot by ID")
-    p_b_delete.add_argument("backup_id", help="Snapshot ID to delete")
-
     # refresh
     p_refresh = sub.add_parser("refresh", help="Refresh Windows desktop icon cache")
     p_refresh.add_argument(
@@ -102,7 +87,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return launch_gui(
             lang=args.lang,
             steam_path=args.steam_path,
-            backup_root=args.backup_dir,
         )
 
     from .service import SteamIconFixerService
@@ -114,7 +98,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     tr = Translator(args.lang)
     service = SteamIconFixerService(
         steam_path=args.steam_path,
-        backup_root=args.backup_dir,
     )
 
     if args.command == "scan":
@@ -142,7 +125,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "fix":
         entries = service.scan_shortcuts(args.dirs, recursive=args.recursive)
-        results, snapshot = service.repair_shortcuts(
+        results = service.repair_shortcuts(
             entries,
             allow_online=not args.no_online,
             force=args.force,
@@ -163,7 +146,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             _print_json(
                 {
                     "dry_run": args.dry_run,
-                    "backup_id": snapshot.backup_id if snapshot else None,
                     "repaired": repaired,
                     "skipped": skipped,
                     "failed": failed,
@@ -180,9 +162,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             elif r.action == "failed":
                 print(f"  [FAILED] {r.shortcut.name} ({r.shortcut.appid}): {r.message}")
 
-        if snapshot:
-            print(tr.t("backup_created", backup_id=snapshot.backup_id, count=len(snapshot.items)))
         print(tr.t("fix_summary", repaired=repaired, skipped=skipped, failed=failed))
+        if failed:
+            names = ("、" if tr.lang == "zh" else ", ").join(
+                dict.fromkeys(r.shortcut.name for r in results if not r.success)
+            )
+            print(tr.t("failed_games", names=names))
         return 0 if failed == 0 and refresh_ok else 1
 
     if args.command == "create":
@@ -218,7 +203,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print("Use --all or --appids <id ...> to create shortcuts.")
             return 0
 
-        results, snapshot = service.create_missing_shortcuts(
+        results = service.create_missing_shortcuts(
             targets,
             dest,
             allow_online=not args.no_online,
@@ -250,7 +235,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 {
                     "dest": str(dest),
                     "dry_run": args.dry_run,
-                    "backup_id": snapshot.backup_id if snapshot else None,
                     "created": created,
                     "failed": failed,
                     "results": [r.to_dict() for r in results],
@@ -264,50 +248,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 prefix = "[DRY-RUN]" if args.dry_run else "[CREATED]"
                 print(f"  {prefix} {r.game.name} ({r.game.appid}) <- {src} -> {r.target_path}")
             else:
-                print(f"  [FAILED] {r.game.name}: {r.message}")
-        if snapshot:
-            print(tr.t("backup_created", backup_id=snapshot.backup_id, count=len(snapshot.items)))
+                print(f"  [FAILED] {r.game.name} ({r.game.appid}): {r.message}")
         print(tr.t("create_summary", created=created, failed=failed))
-        return 0 if failed == 0 else 1
-
-    if args.command == "backups":
-        if args.backup_cmd == "list":
-            snaps = service.list_backups()
-            if args.json:
-                _print_json([s.to_dict() for s in snaps])
-                return 0
-            if not snaps:
-                print("No backup snapshots found.")
-                return 0
-            for s in snaps:
-                print(f"  {s.backup_id}  {s.created_at}  [{s.action}]  {len(s.items)} file(s)")
-            return 0
-
-        if args.backup_cmd == "restore":
-            try:
-                restored, removed = service.restore_backup(
-                    args.backup_id,
-                    auto_refresh=not args.no_refresh,
-                )
-            except FileNotFoundError as exc:
-                print(str(exc), file=sys.stderr)
-                return 1
-            print(
-                tr.t(
-                    "backup_restored",
-                    backup_id=args.backup_id,
-                    restored=restored,
-                    removed=removed,
-                )
+        if failed:
+            names = ("、" if tr.lang == "zh" else ", ").join(
+                dict.fromkeys(r.game.name for r in results if not r.success)
             )
-            return 0
-
-        if args.backup_cmd == "delete":
-            if service.delete_backup(args.backup_id):
-                print(tr.t("backup_deleted", backup_id=args.backup_id))
-                return 0
-            print(f"Backup snapshot not found: {args.backup_id}", file=sys.stderr)
-            return 1
+            print(tr.t("failed_games", names=names))
+        return 0 if failed == 0 else 1
 
     if args.command == "refresh":
         ok, msg = service.refresh_cache(deep=args.deep)

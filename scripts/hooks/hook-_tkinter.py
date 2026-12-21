@@ -3,7 +3,7 @@
 PyInstaller's standard ``hook-_tkinter.py`` copies every Tcl data file.  That
 includes Tcl's timezone database (only for its ``clock`` command), legacy
 non-Windows character-set tables, and message catalogs for dozens of languages
-that are not part of the app's Chinese/English interface.  Keep the complete
+that are not part of the app's Chinese/English interface.  Keep the core
 Tcl/Tk scripts, Tk dialog data, and every Windows ``cp*.enc`` code page so
 Tkinter continues to work for any Windows system locale.
 """
@@ -26,6 +26,11 @@ def _keep_message_catalog(name: str) -> bool:
 
 def _wanted(destination: str) -> bool:
     parts = destination.replace("/", "\\").lower().split("\\")
+    # The app uses WinHTTP, and never loads Tcl tests or the Tk logo gallery.
+    if parts[:2] == ["_tk_data", "images"] or "http1.0" in parts:
+        return False
+    if parts[-1].endswith(".tm") and parts[-1].startswith(("http-", "tcltest-")):
+        return False
     if "tzdata" in parts:
         return False
     if len(parts) >= 2 and parts[-2] == "encoding":

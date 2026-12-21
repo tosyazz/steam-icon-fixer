@@ -3,6 +3,7 @@
 from io import BytesIO
 from pathlib import Path
 
+import pytest
 from PIL import Image
 
 from steam_icon_fixer.icon_converter import validate_icon_file
@@ -114,6 +115,7 @@ def test_create_url_shortcut_and_sanitize(tmp_path: Path) -> None:
         install_dir="Cyberpunk 2077",
         library_path=tmp_path,
     )
+    (tmp_path / "Desktop").mkdir()
     created = create_url_shortcut(tmp_path / "Desktop", game, icon_file=ico)
     assert created.name == "Cyberpunk 2077.url"
     parsed = parse_shortcut_file(created)
@@ -140,3 +142,26 @@ def test_icon_validation_detects_same_size_rewrites(tmp_path: Path) -> None:
     assert validate_icon_file(ico) == (False, "corrupt")
     ico.write_bytes(original)
     assert validate_icon_file(ico) == (True, "ok")
+
+
+def test_interrupted_shortcut_update_keeps_original(tmp_path, monkeypatch):
+    path = tmp_path / "original.url"
+    data = b"[InternetShortcut]\nURL=steam://run/570\n"
+    path.write_bytes(data)
+
+    def interrupted(*_):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("steam_icon_fixer.safe_files.os.fsync", interrupted)
+    with pytest.raises(OSError, match="disk full"):
+        update_url_shortcut_icon(path, "icon.ico")
+    assert path.read_bytes() == data
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_missing_destination_is_not_created(tmp_path):
+    destination = tmp_path / "missing"
+    game = SteamGame("570", "Dota", "Dota", tmp_path)
+    with pytest.raises(FileNotFoundError):
+        create_url_shortcut(destination, game, icon_file=tmp_path / "game.ico")
+    assert not destination.exists()

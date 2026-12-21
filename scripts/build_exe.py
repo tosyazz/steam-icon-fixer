@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import os
 import subprocess
@@ -9,7 +10,6 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ENTRY_SCRIPT = ROOT / "scripts" / "_pyinstaller_entry.py"
 DIST_DIR = ROOT / "dist"
 PACKAGE_DIR = ROOT / "src" / "steam_icon_fixer"
 
@@ -120,37 +120,23 @@ _EXCLUDED_MODULES = (
 )
 
 
-def build(*, console: bool = False, portable: bool = False) -> Path:
-    # Supply the portable default before user arguments, so an explicit
-    # --backup-dir still takes precedence. Never change Windows shell paths.
-    defaults = (
-        '["--backup-dir", str(Path(sys.executable).parent / "SteamIconFixer-data" / "backups")]'
-        if portable
-        else "[]"
-    )
-    ENTRY_SCRIPT.write_text(
-        "from steam_icon_fixer.cli import main\n"
-        "from pathlib import Path\n"
-        "import sys\n"
-        "if __name__ == '__main__':\n"
-        f"    raise SystemExit(main({defaults} + sys.argv[1:]))\n",
-        encoding="utf-8",
-    )
-
+def build(*, console: bool = False, dist_dir: Path = DIST_DIR) -> Path:
+    dist_dir = dist_dir.resolve()
     exe_name = "SteamIconFixer-CLI" if console else "SteamIconFixer"
     cmd = [
         sys.executable,
         "-m",
         "PyInstaller",
         "--noconfirm",
-        "--clean",
+        "--distpath",
+        str(dist_dir),
+        "--specpath",
+        str(ROOT / "build"),
         "--onefile",
         "--optimize",
         "2",
         "--additional-hooks-dir",
         str(ROOT / "scripts" / "hooks"),
-        "--collect-data",
-        "customtkinter",
         "--icon",
         str(PACKAGE_DIR / "app.ico"),
         "--add-data",
@@ -162,13 +148,10 @@ def build(*, console: bool = False, portable: bool = False) -> Path:
     ]
     for mod in _EXCLUDED_MODULES:
         cmd.extend(["--exclude-module", mod])
-    if portable:
-        # Opt in only when running from a trusted, writable working directory.
-        cmd.extend(["--runtime-tmpdir", "."])
     if not console:
         cmd.append("--windowed")
 
-    cmd.append(str(ENTRY_SCRIPT))
+    cmd.append(str(PACKAGE_DIR / "__main__.py"))
     env = os.environ.copy()
     if sys.platform == "win32":
         # Do not collect DLLs from unrelated apps installed on the build host.
@@ -177,19 +160,16 @@ def build(*, console: bool = False, portable: bool = False) -> Path:
             Path(sys.executable).parent, Path(sys.base_prefix), Path(sys.base_prefix) / "DLLs",
             windows / "System32", windows,
         )))
-    try:
-        subprocess.run(cmd, cwd=ROOT, env=env, check=True)
-    finally:
-        ENTRY_SCRIPT.unlink(missing_ok=True)
+    subprocess.run(cmd, cwd=ROOT, env=env, check=True)
 
-    artifact = DIST_DIR / f"{exe_name}.exe"
+    artifact = dist_dir / f"{exe_name}.exe"
     if artifact.is_file():
         digest = hashlib.sha256()
         with artifact.open("rb") as stream:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(chunk)
         sha256 = digest.hexdigest()
-        (DIST_DIR / f"{exe_name}.exe.sha256").write_text(
+        (dist_dir / f"{exe_name}.exe.sha256").write_text(
             f"{sha256}  {artifact.name}\n",
             encoding="utf-8",
         )
@@ -198,4 +178,8 @@ def build(*, console: bool = False, portable: bool = False) -> Path:
 
 
 if __name__ == "__main__":
-    build(console="--console" in sys.argv, portable="--portable" in sys.argv)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--console", action="store_true", help="Build the console executable")
+    parser.add_argument("--dist-dir", type=Path, default=DIST_DIR)
+    args = parser.parse_args()
+    build(console=args.console, dist_dir=args.dist_dir)

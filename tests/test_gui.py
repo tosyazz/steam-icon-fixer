@@ -35,9 +35,10 @@ def test_preview_handles_disappearing_or_corrupt_icon(tmp_path):
 
 
 def test_desktop_workflow(tmp_path, monkeypatch):
-    steam, desktop, backups = _setup_mock_steam_env(tmp_path)
+    steam, desktop = _setup_mock_steam_env(tmp_path)
     monkeypatch.setattr(SteamIconFixerService, "default_scan_dirs", lambda _: [desktop])
     monkeypatch.setattr(SteamIconFixerService, "default_desktop_dir", lambda _: desktop)
+    monkeypatch.setattr("steam_icon_fixer.service.get_public_desktop_dir", lambda: tmp_path / "Public")
     monkeypatch.setattr("steam_icon_fixer.service.refresh_icon_cache", Mock(return_value=(True, "")))
     confirm = Mock(return_value=False)
     monkeypatch.setattr("steam_icon_fixer.gui.messagebox.askyesno", confirm)
@@ -73,7 +74,7 @@ def test_desktop_workflow(tmp_path, monkeypatch):
         pytest.fail(f"GUI timeout: {app.history}")
 
     try:
-        app = SteamIconFixerApp(root, lang="zh", steam_path=steam, backup_root=backups)
+        app = SteamIconFixerApp(root, lang="zh", steam_path=steam)
         assert app.theme == "system" and ctk.get_appearance_mode() == "Light"
         assert app.t("system") in app.btn_theme.cget("text")
         assert not app.options["animations"].get() and not app.motion.enabled
@@ -81,6 +82,46 @@ def test_desktop_workflow(tmp_path, monkeypatch):
         app.options["auto_refresh"].set(False)
         wait()
         assert app.scanned and app.entries[0].needs_fix
+
+        # Exercise the real Tk bindings without moving the user's mouse.
+        tip = app.action_tip
+        bubble = tip.bubble
+        tip.DELAY_MS = 35
+
+        def hover(btn, key):
+            btn._canvas.event_generate("<Enter>")
+            wait(lambda: bubble.winfo_ismapped() and bubble.cget("text") == app.t(key))
+            assert bubble.winfo_rootx() >= app.action_card.winfo_rootx() + app.action_card.winfo_width()
+            assert bubble.winfo_rootx() + bubble.winfo_width() <= root.winfo_rootx() + root.winfo_width()
+            assert bubble.winfo_height() > 15
+            btn._canvas.event_generate("<Leave>")
+            btn._text_label.event_generate("<Enter>")
+            root.update()
+            assert bubble.winfo_ismapped() and tip.timer is None
+            btn._text_label.event_generate("<Leave>")
+            wait(lambda: not bubble.winfo_ismapped())
+
+        app.btn_diagnose._canvas.event_generate("<Enter>")
+        assert not bubble.winfo_ismapped()
+        app.btn_diagnose._canvas.event_generate("<Leave>")
+        wait(lambda: tip.timer is None)
+        assert not bubble.winfo_ismapped()
+        hover(app.btn_diagnose, "tip_diagnose")
+        app.btn_primary_action._canvas.event_generate("<Enter>")
+        wait(lambda: bubble.winfo_ismapped())
+        root.event_generate("<Escape>")
+        if root.focus_displayof() is not None:
+            assert tip.active is None
+        else:
+            # Headless Tk servers can ignore synthetic keyboard events.
+            assert root.bind("<Escape>")
+            tip.hide()
+        hover(app.btn_primary_action, "tip_repair")
+        hover(app.rescan, "tip_scan")
+        hover(app.btn_refresh_desktop, "tip_refresh")
+        app.options["force"].set(True)
+        hover(app.btn_primary_action, "tip_force")
+        app.options["force"].set(False)
 
         # The icon source is no longer a choice: every shortcut uses Steam's
         # official desktop clienticon ICO.
@@ -93,7 +134,10 @@ def test_desktop_workflow(tmp_path, monkeypatch):
         with monkeypatch.context() as refresh:
             quick = Mock(return_value=(True, ""))
             refresh.setattr(app.service, "refresh_cache", quick)
-            app.refresh()
+            app.btn_refresh_desktop._canvas.event_generate("<Enter>")
+            wait(lambda: bubble.winfo_ismapped())
+            app.btn_refresh_desktop._canvas.event_generate("<ButtonPress-1>")
+            assert tip.active is None
             app.refresh()
             wait()
             quick.assert_called_once_with(deep=False)
@@ -140,11 +184,28 @@ def test_desktop_workflow(tmp_path, monkeypatch):
         wait()
         entry = app.entries[0]
         assert not entry.needs_fix and app.previews[entry.path].size == (80, 80)
-        assert app.t("saved") in app.notice
+        assert set(app.nav) == {"repair", "create", "settings"}
+        hover(app.btn_primary_action, "tip_create")
 
         app.navigate("create")
         wait()
-        assert [game.appid for game in app.games] == ["570"]
+        assert [game.appid for game in app.games] == ["570", "730"]
+        assert app.present == {"730"} and not app.selected
+        assert app.game_count.cget("text") == app.t("game_counts", total=2, present=1, missing=1)
+        _, locked, badge = app.game_slots[1]
+        assert locked.get() and locked.cget("state") == "disabled" and badge.winfo_ismapped()
+        locked.toggle()
+        assert locked.get() and not app.selected and app.add_button.cget("state") == "disabled"
+        app.query = "730"
+        app.game_rows()
+        assert app.game_slots[0][1].get() and app.select_button.cget("state") == "disabled"
+        app.toggle_all()
+        assert not app.selected
+        app.query = ""
+        app.game_rows()
+        assert not app.game_slots[0][1].get() and app.game_slots[0][1].cget("state") == "normal"
+        assert not app.game_slots[0][2].winfo_manager()
+        hover(app.rescan, "tip_games")
         assert "icon_source" not in app.policy()
         assert not any(isinstance(w, ctk.CTkRadioButton) for row in app.top.winfo_children()
                        for w in row.winfo_children())
@@ -156,13 +217,13 @@ def test_desktop_workflow(tmp_path, monkeypatch):
         game.name, game.manifest_name = "Dota 2", ""
         app.query = ""
         app.game_rows()
-        check = app.rows.winfo_children()[0].winfo_children()[0]
+        check = app.game_slots[0][1]
         check.toggle()
         assert app.selected == {"570"}
         current_rows = app.rows
         with monkeypatch.context() as cached:
             find = Mock(side_effect=AssertionError("Unexpected repeat scan"))
-            cached.setattr(app.service, "find_missing_shortcuts", find)
+            cached.setattr(app.service, "list_shortcut_status", find)
             app.navigate("settings")
             app.navigate("repair")
             app.navigate("create")
@@ -172,6 +233,10 @@ def test_desktop_workflow(tmp_path, monkeypatch):
         check.toggle()
         assert not app.selected
         app.toggle_all()
+        assert locked.get() and app.selected == {"570"}
+        app.toggle_all()
+        assert locked.get() and not app.selected
+        app.toggle_all()
         app.query = "no match"
         app.game_rows()
         assert app.selected == {"570"} and not app.filtered
@@ -179,30 +244,34 @@ def test_desktop_workflow(tmp_path, monkeypatch):
         app.game_rows()
         app.create_selected()
         wait()
-        assert not app.games and (desktop / "Dota 2.url").is_file()
-        app.navigate("backups")
-        wait()
-        assert len(app.snapshots) == 2
-        added = next(s for s in app.snapshots if s.action == "create")
-        app.modify_backup(added, False)
-        assert not app.busy and (desktop / "Dota 2.url").is_file()
-        confirm.return_value = True
-        app.modify_backup(added, False)
-        wait()
-        assert not (desktop / "Dota 2.url").exists()
-        app.modify_backup(added, True)
-        wait()
-        assert len(app.snapshots) == 1
-        app.modify_backup(app.snapshots[0], False)
-        wait()
-        app.navigate("repair")
-        wait()
-        assert app.entries[0].needs_fix
+        assert (desktop / "Dota 2.url").is_file()
+        assert app.present == {"570", "730"} and not app.selected
+        assert len(list(desktop.glob("*.url"))) == 2
+        assert all(c.get() and c.cget("state") == "disabled" for _, c, _ in app.game_slots[:2])
+        assert app.select_button.cget("state") == app.add_button.cget("state") == "disabled"
+        (desktop / "Dota 2.url").unlink()
+        app._invalidate("create")
         app.navigate("settings")
         app.set_language("English")
         assert app.tr.lang == "en"
         wait()
         assert app.top.winfo_height() < 10 and app.footer.winfo_height() >= 30
+        app.navigate("create")
+        wait()
+        assert app.present == {"730"}
+        assert app.game_slots[1][2].cget("text") == "Shortcut exists"
+        # Steam creates a differently named shortcut after the user selects the game.
+        app.toggle_all()
+        assert app.selected == {"570"}
+        late_url = desktop / "Different title.url"
+        late_url.write_text("[InternetShortcut]\nURL=steam://run/570\n")
+        app.create_selected()
+        wait()
+        assert app.present == {"570", "730"} and not app.selected
+        assert not (desktop / "Dota 2.url").exists()
+        late_url.unlink()
+        app.navigate("settings")
+        wait()
         app.toggle_log()
         cache = Mock(return_value=(True, ""))
         monkeypatch.setattr(app.service, "refresh_cache", cache)
@@ -217,6 +286,7 @@ def test_desktop_workflow(tmp_path, monkeypatch):
         app.navigate("repair")
         wait()
         assert app.scanned and not app.entries
+        hover(app.btn_primary_action, "tip_settings")
         with monkeypatch.context() as invalid:
             invalid.setattr(
                 app.service, "scan_shortcuts", Mock(side_effect=OSError("Test folder unavailable"))
@@ -236,17 +306,18 @@ def test_desktop_workflow(tmp_path, monkeypatch):
         def slow(*args, **kwargs):
             gate.wait(timeout=4)
             late.set()
-            return [], 0
+            return [], set()
 
         with monkeypatch.context() as reads:
-            reads.setattr(app.service, "find_missing_shortcuts", slow)
+            reads.setattr(app.service, "list_shortcut_status", slow)
+            app.loaded_at["create"] = time.monotonic() - 31
             app.navigate("create")
             assert app.busy
             app.navigate("settings")
             assert app.page == "settings"
             app.set_steam(steam)
             wait()
-            reads.setattr(app.service, "find_missing_shortcuts", lambda *a, **kw: (games, len(games)))
+            reads.setattr(app.service, "list_shortcut_status", lambda *a, **kw: (games, {"17"}))
             app.navigate("create")
             wait()
             gate.set()
@@ -257,7 +328,9 @@ def test_desktop_workflow(tmp_path, monkeypatch):
             app.game_rows(1)
             assert app.game_slots[0][1] is first and not first.get()
             assert first.cget("text") == "Game 16"
+            assert app.game_slots[1][1].get() and app.game_slots[1][1].cget("state") == "disabled"
             app.game_rows(0)
+            assert not app.game_slots[1][1].get() and app.game_slots[1][1].cget("state") == "normal"
             assert first.get()
             app.options["animations"].set(False)
             app.option_changed("animations")
@@ -291,11 +364,81 @@ def test_desktop_workflow(tmp_path, monkeypatch):
         assert "Win11 workbench status check" in app.recent_label.cget("text")
         app.navigate("settings")
         wait()
+        # Both one-shot actions preview before writing. Never use the real hosts file.
+        with monkeypatch.context() as maintenance:
+            from steam_icon_fixer.steam_hosts import HostsPlan
+            preview = HostsPlan(b"old", b"new", ("cdn.cloudflare.steamstatic.com",))
+            apply = Mock(return_value=tmp_path / "hosts.bak")
+            maintenance.setattr("steam_icon_fixer.diagnostics.inspect_hosts", Mock(return_value=preview))
+            maintenance.setattr("steam_icon_fixer.diagnostics.apply_confirmed_hosts", apply)
+            maintenance.setattr("steam_icon_fixer.gui.apply_confirmed_hosts", apply)
+            maintenance.setattr("steam_icon_fixer.gui.messagebox.showinfo", Mock())
+            confirm.return_value = False
+            assert app.btn_diagnose.winfo_ismapped()
+            assert app.btn_diagnose.cget("text") == app.t("diag_button")
+            app.btn_diagnose.invoke()
+            wait()
+            assert preview.domains[0] in confirm.call_args.args[1]
+            assert confirm.call_args.kwargs["default"] == "no"
+            apply.assert_not_called()
+            confirm.side_effect = [True, False]
+            app.check_icons()
+            wait()
+            apply.assert_not_called()
+            assert "hosts" in confirm.call_args.args[1]
+            assert confirm.call_args.kwargs["default"] == "no"
+            confirm.side_effect = None
+            confirm.return_value = True
+            app.check_icons()
+            wait()
+            apply.assert_called_once_with(preview)
+            undo = HostsPlan(b"new", b"old", preview.domains, restoring=True)
+            maintenance.setattr("steam_icon_fixer.gui.inspect_hosts_restore", Mock(return_value=undo))
+            confirm.return_value = False
+            app.restore_hosts()
+            wait()
+            assert confirm.call_args.args[0] == app.t("hosts_restore")
+            assert confirm.call_args.kwargs["default"] == "no"
+            apply.assert_called_once_with(preview)
+            confirm.return_value = True
+            app.restore_hosts()
+            wait()
+            apply.assert_called_with(undo)
+            ico = next((steam / "steam/games").glob("*.ico"))
+            data = ico.read_bytes()
+            ico.unlink()
+            app.service.icon_output_dir = tmp_path / "local-cache"
+            app.service.icon_output_dir.mkdir()
+            (app.service.icon_output_dir / ico.name).write_bytes(data)
+            confirm.return_value = False
+            app.check_cache()
+            wait()
+            assert not ico.exists()
+            confirm.return_value = True
+            app.check_cache()
+            wait()
+            assert ico.read_bytes() == data
+            assert app.page == "settings" and app.watch is None
+        assert not app.options["watch"].get() and app.watch is None
+        monkeypatch.setattr("steam_icon_fixer.gui.POLL_MS", 50)
+        monkeypatch.setattr("steam_icon_fixer.desktop_watch.SETTLE_SECONDS", 0.05)
+        app.options["watch"].set(True)
+        app.option_changed("watch")
+        wait(lambda: app.watch.known is not None)
+        incoming = desktop / "Steam New.url"
+        incoming.write_text("[InternetShortcut]\nURL=steam://rungameid/570\n")
+        wait(lambda: not app.busy and "Steam New" in app.notice)
+        assert "IconFile=" in incoming.read_text()
+        assert app.page == "settings"
+        app.options["watch"].set(False)
+        app.option_changed("watch")
+        assert app.watch is None and app.watch_timer is None and "watch" not in app.reads
         app._notify("Theme test", warning=True)
         light_bg = app.feedback.cget("bg")
         system_mode.return_value = 1
         wait(lambda: ctk.get_appearance_mode() == "Dark")
         assert app.feedback.cget("bg") != light_bg
+        hover(app.btn_diagnose, "tip_diagnose")
         app._cycle_theme()
         assert app.theme == "light" and ctk.get_appearance_mode() == "Light"
         assert app.t("light") in app.settings_summary.get()

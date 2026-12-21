@@ -142,7 +142,6 @@ def convert_image_bytes_to_ico(data: bytes, output_path: Path | None) -> bool:
     if not ico:
         return False
     if output_path is not None:
-        output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_bytes(ico)
     return True
 

@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from .icon_converter import validate_icon_file
+from .safe_files import install_file, read_regular
 from .models import ShortcutEntry, ShortcutStatus, SteamGame
 
 _STEAM_URL_RE = re.compile(
@@ -28,7 +29,10 @@ _WINDOWS_RESERVED_NAMES = {
 
 def read_text_auto(path: Path) -> tuple[str, str]:
     """Read a .url file while detecting its encoding."""
-    raw = path.read_bytes()
+    return _decode_text(path.read_bytes())
+
+
+def _decode_text(raw: bytes) -> tuple[str, str]:
     if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
         return raw.decode("utf-16"), "utf-16"
     if raw.startswith(b"\xef\xbb\xbf"):
@@ -122,7 +126,7 @@ def existing_steam_appids(directory: Path) -> set[str]:
     return appids
 
 
-def parse_shortcut_file(path: Path) -> ShortcutEntry | None:
+def parse_shortcut_file(path: Path, *, local_only: bool = False) -> ShortcutEntry | None:
     """Parse a .url file and return a ShortcutEntry if it is a Steam game shortcut."""
     inet = _read_internet_shortcut(path)
     if not inet:
@@ -134,6 +138,11 @@ def parse_shortcut_file(path: Path) -> ShortcutEntry | None:
 
     raw_icon_file = inet.get("iconfile")
     icon_file = raw_icon_file.strip().strip('"') if raw_icon_file else None
+    if local_only and icon_file:
+        # Never follow a network icon reference during automatic inspection.
+        expanded = os.path.expandvars(icon_file).replace("/", "\\")
+        if expanded.startswith("\\\\"):
+            return None
     raw_index = inet.get("iconindex", "0")
     try:
         icon_index = int(raw_index)
@@ -208,7 +217,10 @@ def update_url_shortcut_icon(
     icon_index: int = 0,
 ) -> None:
     """Safely update IconFile and IconIndex inside an existing .url file, preserving structure."""
-    text, _ = read_text_auto(path)
+    original = read_regular(path)
+    if original is None:
+        raise FileNotFoundError(str(path))
+    text, _ = _decode_text(original)
     lines = text.splitlines()
     icon_str = str(icon_file)
 
@@ -265,7 +277,7 @@ def update_url_shortcut_icon(
             ]
         )
 
-    path.write_bytes(_encode_url_text("\n".join(out_lines)))
+    install_file(path, original, _encode_url_text("\n".join(out_lines)), keep_backup=False)
 
 
 def sanitize_shortcut_filename(name: str, fallback_appid: str = "game") -> str:
@@ -307,7 +319,6 @@ def create_url_shortcut(
     if dry_run:
         return target
 
-    dest_dir.mkdir(parents=True, exist_ok=True)
     lines = [
         "[{000214A0-0000-0000-C000-000000000046}]",
         "Prop3=19,0",

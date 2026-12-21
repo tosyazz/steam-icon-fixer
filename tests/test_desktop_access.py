@@ -1,6 +1,5 @@
-"""Shortcut folder authorization and safe rollback tests use only temporary shortcuts."""
+"""Shortcut folder authorization tests use only temporary shortcuts."""
 
-import shutil
 import sys
 from pathlib import Path
 
@@ -16,8 +15,8 @@ from tests.test_service_and_cli import _setup_mock_steam_env
 
 @pytest.fixture
 def denied_desktop(tmp_path, monkeypatch):
-    steam, desktop, backups = _setup_mock_steam_env(tmp_path)
-    svc = SteamIconFixerService(steam, backup_root=backups, icon_output_dir=tmp_path / "icons")
+    steam, desktop = _setup_mock_steam_env(tmp_path)
+    svc = SteamIconFixerService(steam, icon_output_dir=tmp_path / "icons")
     # These tests use synthetic AppIDs for the access flow; give them an official-style ICO.
     icon_path = tmp_path / "official.ico"
     icon_path.write_bytes(_make_ico_bytes())
@@ -47,13 +46,12 @@ def test_authorization_only_for_denied_files_and_partial_success(denied_desktop,
         return {second: "Cancelled"}
 
     monkeypatch.setattr(service, "copy_shortcuts_with_consent", authorize)
-    results, snap = svc.create_missing_shortcuts(
+    results = svc.create_missing_shortcuts(
         games, desktop, request_access=True, allow_online=False, auto_refresh=False
     )
     assert [r.success for r in results] == [True, True, False]
     assert results[-1].access_denied and "Cancelled" in results[-1].message
-    assert len(snap.items) == 2
-    assert svc.restore_backup(snap.backup_id, auto_refresh=False) == (0, 2)
+    assert all(r.target_path.exists() == r.success for r in results)
 
 
 def test_no_permission_dialog_for_preview_or_unattended_cli(denied_desktop, monkeypatch):
@@ -61,20 +59,20 @@ def test_no_permission_dialog_for_preview_or_unattended_cli(denied_desktop, monk
     game = SteamGame("123", "Denied", "Denied", desktop)
     monkeypatch.setattr(service, "copy_shortcuts_with_consent", lambda _: pytest.fail("dialog"))
     for dry in (True, False):
-        results, snap = svc.create_missing_shortcuts(
+        results = svc.create_missing_shortcuts(
             [game], desktop, dry_run=dry, request_access=dry, allow_online=False, auto_refresh=False
         )
-        assert results[0].success == dry and snap is None
+        assert results[0].success == dry
 
 
-def test_cancellation_does_not_create_restore_point(denied_desktop, monkeypatch):
+def test_cancellation_does_not_create_shortcut(denied_desktop, monkeypatch):
     svc, desktop = denied_desktop
     game = SteamGame("123", "Denied", "Denied", desktop)
     monkeypatch.setattr(service, "copy_shortcuts_with_consent", lambda files: {p: "cancel" for p in files})
-    results, snap = svc.create_missing_shortcuts(
+    results = svc.create_missing_shortcuts(
         [game], desktop, request_access=True, allow_online=False, auto_refresh=False
     )
-    assert not results[0].success and snap is None and not (desktop / "Denied.url").exists()
+    assert not results[0].success and not (desktop / "Denied.url").exists()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Shell")
@@ -86,36 +84,9 @@ def test_native_copy_never_replaces_existing_shortcuts(tmp_path):
     assert target.read_bytes() == payload
 
 
-def test_restore_removes_only_unmodified_created_shortcuts(tmp_path):
-    steam, desktop, backups = _setup_mock_steam_env(tmp_path)
-    svc = SteamIconFixerService(steam, backup_root=backups, icon_output_dir=tmp_path / "icons")
-    game = svc.list_installed_games()["570"]
-    results, snap = svc.create_missing_shortcuts(
-        [game], desktop, allow_online=False, auto_refresh=False
-    )
-    assert results[0].success and snap is not None
-    created = results[0].target_path
-    copy_dir = tmp_path / "Copy"
-    copy_dir.mkdir()
-    shutil.copy2(created, copy_dir / created.name)
-    # Rollback deletes the shortcut it created, never an unrelated copy elsewhere.
-    assert svc.restore_backup(snap.backup_id, auto_refresh=False) == (0, 1)
-    assert not created.exists() and (copy_dir / created.name).exists()
-    assert svc.restore_backup(snap.backup_id, auto_refresh=False) == (0, 0)
-
-    # A shortcut the user has changed since creation must also be left alone.
-    results, snap = svc.create_missing_shortcuts(
-        [game], desktop, allow_online=False, auto_refresh=False
-    )
-    created = results[0].target_path
-    created.write_bytes(b"edited by the user")
-    assert svc.restore_backup(snap.backup_id, auto_refresh=False) == (0, 0)
-    assert created.read_bytes() == b"edited by the user"
-
-
 def test_default_scan_scope_is_standard_windows_folders(tmp_path, monkeypatch):
-    steam, desktop, backups = _setup_mock_steam_env(tmp_path)
-    svc = SteamIconFixerService(steam, backup_root=backups, icon_output_dir=tmp_path / "icons")
+    steam, desktop = _setup_mock_steam_env(tmp_path)
+    svc = SteamIconFixerService(steam, icon_output_dir=tmp_path / "icons")
     organizer = tmp_path / "Organizer" / "Games"
     organizer.mkdir(parents=True)
     shortcut = desktop / "Counter-Strike 2.url"
@@ -136,3 +107,33 @@ def test_json_survives_legacy_windows_pipe(capsys):
     payload = {"name": "\u00c9dition \u6e38\u620f \U0001f3ae"}
     _print_json(payload)
     assert json.loads(capsys.readouterr().out.encode("gbk")) == payload
+
+
+def test_temp_path_ignores_relative_or_missing_locations(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TEMP", ".")
+    monkeypatch.setenv("TMP", str(tmp_path / "missing"))
+    monkeypatch.delenv("TMPDIR", raising=False)
+    if sys.platform == "win32":
+        with pytest.raises(FileNotFoundError):
+            shell_copy.system_temp_dir()
+    else:
+        assert shell_copy.system_temp_dir() == Path("/tmp")
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Shell")
+def test_cancelled_copy_cleans_staging_file(tmp_path, monkeypatch):
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setenv("TEMP", str(temp))
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "game.url"
+
+    def cancel(staged, destination):
+        assert all(p.parent == temp and p.is_file() for p in staged)
+        raise PermissionError("cancelled")
+
+    monkeypatch.setattr(shell_copy, "_shell_copy", cancel)
+    assert target in shell_copy.copy_shortcuts_with_consent({target: b"data"})
+    assert list(tmp_path.rglob("*")) == [temp]

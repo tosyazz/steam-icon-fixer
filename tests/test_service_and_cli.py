@@ -53,10 +53,9 @@ def _add_official_icons(steam: Path, games: list[tuple[str, str, tuple[int, int,
     (cache / "appinfo.vdf").write_bytes(header + records + struct.pack("<I", len(_APPINFO_KEYS)) + keys)
 
 
-def _setup_mock_steam_env(tmp_path: Path) -> tuple[Path, Path, Path]:
+def _setup_mock_steam_env(tmp_path: Path) -> tuple[Path, Path]:
     steam = tmp_path / "Steam"
     desktop = tmp_path / "Desktop"
-    backups = tmp_path / "Backups"
     desktop.mkdir()
 
     # Create installed games 730 (has broken shortcut) and 570 (missing shortcut)
@@ -95,12 +94,31 @@ def _setup_mock_steam_env(tmp_path: Path) -> tuple[Path, Path, Path]:
         "[InternetShortcut]\nURL=steam://rungameid/730\nIconIndex=0\nIconFile=C:\\OldSteam\\missing.ico\n",
         encoding="utf-8",
     )
-    return steam, desktop, backups
+    return steam, desktop
 
 
-def test_service_repair_create_and_rollback(tmp_path: Path) -> None:
-    steam, desktop, backups = _setup_mock_steam_env(tmp_path)
-    svc = SteamIconFixerService(steam_path=steam, backup_root=backups)
+def test_installed_shortcut_status_respects_destination_and_public_desktop(tmp_path, monkeypatch):
+    steam, desktop = _setup_mock_steam_env(tmp_path)
+    service = SteamIconFixerService(steam)
+    public = tmp_path / "Public"
+    public.mkdir()
+    monkeypatch.setattr("steam_icon_fixer.service.get_public_desktop_dir", lambda: public)
+    for filename, appid in (("Renamed", "570"), ("Duplicate", "0570"), ("Unknown", "999")):
+        (public / f"{filename}.url").write_text(f"[InternetShortcut]\nURL=steam://rungameid/{appid}\n")
+    ordered, existing = service.list_shortcut_status(desktop)
+    assert [game.appid for game in ordered] == ["570", "730"]
+    assert existing == {"730"}  # The shortcut counts even if its icon needs repair.
+    assert service.list_shortcut_status(desktop, include_public=True)[1] == {"730", "570"}
+    assert service.list_shortcut_status(tmp_path / "Other")[1] == set()
+    assert [game.appid for game in service.find_missing_shortcuts(desktop)[0]] == ["570"]
+
+
+def test_service_repair_create_without_data_folders(tmp_path: Path, monkeypatch) -> None:
+    steam, desktop = _setup_mock_steam_env(tmp_path)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "LocalAppData"))
+    monkeypatch.chdir(tmp_path)
+    initial = set(tmp_path.rglob("*"))
+    svc = SteamIconFixerService(steam_path=steam)
 
     # Scan detects 1 broken shortcut
     entries = svc.scan_shortcuts([desktop])
@@ -108,12 +126,11 @@ def test_service_repair_create_and_rollback(tmp_path: Path) -> None:
     assert entries[0].status == ShortcutStatus.MISSING_ICON_FILE
 
     # Repair shortcut
-    results, fix_snap = svc.repair_shortcuts(
+    results = svc.repair_shortcuts(
         entries, allow_online=False, auto_refresh=False
     )
     assert len(results) == 1
     assert results[0].action == "repaired"
-    assert fix_snap is not None
 
     # Re-scan confirms healthy
     entries_after = svc.scan_shortcuts([desktop])
@@ -125,28 +142,21 @@ def test_service_repair_create_and_rollback(tmp_path: Path) -> None:
     assert [g.appid for g in missing] == ["570"]
 
     # Create missing shortcut
-    create_res, create_snap = svc.create_missing_shortcuts(
+    create_res = svc.create_missing_shortcuts(
         missing, desktop, allow_online=False, auto_refresh=False
     )
     assert len(create_res) == 1 and create_res[0].success
-    assert create_snap is not None
     assert (desktop / "Dota 2.url").is_file()
-
-    # Rollback creation removes Dota 2.url
-    _, removed = svc.restore_backup(create_snap.backup_id, auto_refresh=False)
-    assert removed == 1
-    assert not (desktop / "Dota 2.url").exists()
+    assert set(tmp_path.rglob("*")) == initial | {desktop / "Dota 2.url"}
 
 
-def test_cli_scan_fix_create_and_backups(tmp_path: Path, capsys) -> None:
-    steam, desktop, backups = _setup_mock_steam_env(tmp_path)
+def test_cli_scan_fix_create_without_backups(tmp_path: Path, capsys) -> None:
+    steam, desktop = _setup_mock_steam_env(tmp_path)
     base_args = [
         "--lang",
         "en",
         "--steam-path",
         str(steam),
-        "--backup-dir",
-        str(backups),
     ]
 
     # scan --json
@@ -164,14 +174,14 @@ def test_cli_scan_fix_create_and_backups(tmp_path: Path, capsys) -> None:
     dry_data = json.loads(capsys.readouterr().out)
     assert dry_data["dry_run"] is True
     assert dry_data["repaired"] == 1
-    assert dry_data["backup_id"] is None
+    assert "backup_id" not in dry_data
 
     # fix (real)
     rc = main([*base_args, "fix", "--dirs", str(desktop), "--no-online", "--no-refresh", "--json"])
     assert rc == 0
     fix_data = json.loads(capsys.readouterr().out)
     assert fix_data["repaired"] == 1
-    assert fix_data["backup_id"] is not None
+    assert "backup_id" not in fix_data
 
     # create --all
     rc = main(
@@ -181,51 +191,37 @@ def test_cli_scan_fix_create_and_backups(tmp_path: Path, capsys) -> None:
     create_data = json.loads(capsys.readouterr().out)
     assert create_data["created"] == 1
 
-    # backups list
-    rc = main([*base_args, "backups", "list", "--json"])
-    assert rc == 0
-    snaps = json.loads(capsys.readouterr().out)
-    assert len(snaps) == 2
-
-    # backups restore
-    rc = main([*base_args, "backups", "restore", fix_data["backup_id"], "--no-refresh"])
-    assert rc == 0
-    capsys.readouterr()
-
 
 def test_dry_run_leaves_no_icons_or_folders(tmp_path, monkeypatch):
-    steam, desktop, backups = _setup_mock_steam_env(tmp_path)
-    svc = SteamIconFixerService(steam, backup_root=backups)
+    steam, desktop = _setup_mock_steam_env(tmp_path)
+    svc = SteamIconFixerService(steam)
     game = svc.list_installed_games()["570"]
     original = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
     monkeypatch.setattr(svc, "list_installed_games", lambda **kw: pytest.fail("unnecessary manifest scan"))
     monkeypatch.setattr("steam_icon_fixer.service.refresh_icon_cache", lambda **kw: pytest.fail("refresh"))
-    fixed, snap = svc.repair_shortcuts(svc.scan_shortcuts([desktop]), dry_run=True, allow_online=False)
-    assert fixed[0].action == "dry_run" and snap is None
-    created, snap = svc.create_missing_shortcuts([game], tmp_path / "new", dry_run=True, allow_online=False)
-    assert created[0].success and snap is None
-    assert not any(p.exists() for p in (backups, tmp_path / "new"))
+    fixed = svc.repair_shortcuts(svc.scan_shortcuts([desktop]), dry_run=True, allow_online=False)
+    assert fixed[0].action == "dry_run"
+    created = svc.create_missing_shortcuts([game], tmp_path / "new", dry_run=True, allow_online=False)
+    assert created[0].success
+    assert not (tmp_path / "new").exists()
     assert original == {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
 
 
-def test_create_collision_and_rollback_preserve_existing_file(tmp_path):
-    steam, desktop, backups = _setup_mock_steam_env(tmp_path)
-    svc = SteamIconFixerService(steam, backup_root=backups)
+def test_create_collision_preserves_existing_file(tmp_path):
+    steam, desktop = _setup_mock_steam_env(tmp_path)
+    svc = SteamIconFixerService(steam)
     game = svc.list_installed_games()["570"]
     existing = desktop / "Dota 2.url"
     existing.write_bytes(b"unrelated file")
-    preview, _ = svc.create_missing_shortcuts([game], desktop, allow_online=False, dry_run=True)
-    created, snapshot = svc.create_missing_shortcuts([game], desktop, allow_online=False, auto_refresh=False)
+    preview = svc.create_missing_shortcuts([game], desktop, allow_online=False, dry_run=True)
+    created = svc.create_missing_shortcuts([game], desktop, allow_online=False, auto_refresh=False)
     assert created[0].target_path == preview[0].target_path == desktop / "Dota 2 (570).url"
-    assert existing.read_bytes() == b"unrelated file"
-    assert svc.restore_backup(snapshot.backup_id, auto_refresh=False) == (0, 1)
-    assert not created[0].target_path.exists()
     assert existing.read_bytes() == b"unrelated file"
 
 
 def test_failed_icon_write_does_not_abort_batch(tmp_path, monkeypatch):
-    steam, desktop, backups = _setup_mock_steam_env(tmp_path)
-    svc = SteamIconFixerService(steam, backup_root=backups)
+    steam, desktop = _setup_mock_steam_env(tmp_path)
+    svc = SteamIconFixerService(steam)
     (desktop / "Z.url").write_text("[InternetShortcut]\nURL=steam://run/570\n")
     from steam_icon_fixer.icon_resolver import IconResolver
 
@@ -237,24 +233,23 @@ def test_failed_icon_write_does_not_abort_batch(tmp_path, monkeypatch):
         return resolve(self, appid, **kw)
 
     monkeypatch.setattr(IconResolver, "resolve", fail_one)
-    results, snapshot = svc.repair_shortcuts(svc.scan_shortcuts([desktop]), allow_online=False, auto_refresh=False)
+    results = svc.repair_shortcuts(svc.scan_shortcuts([desktop]), allow_online=False, auto_refresh=False)
     assert [r.action for r in results] == ["repaired", "failed"]
-    assert svc.restore_backup(snapshot.backup_id, auto_refresh=False) == (1, 0)
 
 
 def test_cli_create_deduplicates_appids_and_skips_extra_scan(tmp_path, monkeypatch, capsys):
-    steam, desktop, backups = _setup_mock_steam_env(tmp_path)
+    steam, desktop = _setup_mock_steam_env(tmp_path)
     monkeypatch.setattr(SteamIconFixerService, "find_missing_shortcuts", lambda *a, **k: pytest.fail("scan"))
-    assert main(["--steam-path", str(steam), "--backup-dir", str(backups), "create", "--dest",
+    assert main(["--steam-path", str(steam), "create", "--dest",
                  str(desktop), "--appids", "570", "570", "--no-online", "--dry-run", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["created"] == 1
     assert not (desktop / "Dota 2.url").exists()
 
 
 def test_cli_create_reports_unknown_appid_as_failure(tmp_path, capsys):
-    steam, desktop, backups = _setup_mock_steam_env(tmp_path)
+    steam, desktop = _setup_mock_steam_env(tmp_path)
     rc = main([
-        "--steam-path", str(steam), "--backup-dir", str(backups), "create", "--dest",
+        "--steam-path", str(steam), "create", "--dest",
         str(desktop), "--appids", "000570", "999999", "--no-online", "--no-refresh", "--json",
     ])
     assert rc == 1
@@ -277,8 +272,8 @@ def test_cli_refuses_conflicting_refresh_modes(tmp_path, monkeypatch):
 
 
 def test_missing_games_does_not_open_icon_files(tmp_path, monkeypatch):
-    steam, desktop, backups = _setup_mock_steam_env(tmp_path)
-    svc = SteamIconFixerService(steam, backup_root=backups)
+    steam, desktop = _setup_mock_steam_env(tmp_path)
+    svc = SteamIconFixerService(steam)
     monkeypatch.setattr("steam_icon_fixer.url_shortcut.validate_icon_file", lambda p: pytest.fail(str(p)))
     missing, total = svc.find_missing_shortcuts(desktop)
     assert total == 2 and [g.appid for g in missing] == ["570"]

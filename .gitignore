@@ -8,14 +8,26 @@ __pycache__/
 build/
 dist/
 *.spec
+*.exe
+*.exe.sha256
+*.tmp
+*.bak
+*.dmp
+*.pdb
 .pytest_cache/
 .coverage
 htmlcov/
+.mypy_cache/
+.ruff_cache/
+.tox/
 
 # Virtual environments
 .venv/
 venv/
 env/
+.env
+.env.*
+!.env.example
 
 # IDE & OS
 .vscode/
@@ -27,7 +39,8 @@ desktop.ini
 # Local runtime backups / cache
 backups/
 *.log
-SteamIconFixer*/
+/SteamIconFixer/
+/SteamIconFixer-data/
 _MEI*/
 pytest-of-*/
 

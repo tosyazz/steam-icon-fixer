@@ -204,15 +204,3 @@ def refresh_icon_cache(*, deep: bool = False) -> tuple[bool, str]:
     notify_shell_icon_change()
     _run_hidden(["ie4uinit.exe", "-show"])
     return True, f"Deep rebuild completed ({deleted} cache file(s) cleared)."
-
-
-def open_folder_in_explorer(path: Path) -> bool:
-    """Open a directory in the native OS file manager."""
-    path.mkdir(parents=True, exist_ok=True)
-    if sys.platform == "win32":
-        try:
-            os.startfile(str(path))  # type: ignore[attr-defined]
-            return True
-        except OSError:
-            return False
-    return False
