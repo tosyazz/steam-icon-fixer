@@ -119,6 +119,19 @@ namespace SteamIcons
             string ico = Path.Combine(dir,"440.ico");
             using (var f = File.Create(ico)) SystemIcons.Information.Save(f);
             Check(Steam.IconIssue(ico) == "" && !Steam.ValidIcon(new byte[25]),"ICO structure");
+            Check(Files.Same(root, AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\')) &&
+                  Files.Same(root, Environment.CurrentDirectory), "simulated desktop is EXE and working directory");
+            string sub = Directory.CreateDirectory(Path.Combine(root,"Games")).FullName;
+            string nested = Path.Combine(sub,"game.url");
+            File.WriteAllText(file,uri);
+            File.WriteAllText(nested,uri);
+            var entries = Directory.GetFileSystemEntries(root,"*",SearchOption.AllDirectories).OrderBy(p=>p).ToArray();
+            Check(test.Inspect(file,true).Status == "已修复" && new Shortcut(file).Icon == ico,
+                  "repair a shortcut next to the executable");
+            Check(File.ReadAllText(nested) == uri && test.Inspect(nested,true).Status == "已修复" &&
+                  new Shortcut(nested).Icon == ico, "repair only the selected shortcut in a subfolder");
+            Check(entries.SequenceEqual(Directory.GetFileSystemEntries(root,"*",SearchOption.AllDirectories).OrderBy(p=>p)),
+                  "no sidecar files or directories");
             foreach (var encoding in new Encoding[] {Encoding.Unicode, Encoding.BigEndianUnicode, new UTF8Encoding(false), Encoding.UTF8, Encoding.Default}) {
                 string note = encoding.GetString(encoding.GetBytes("测试")) == "测试" ? "测试" : "test";
                 string text = "[other]\nIconFile=keep\n" + uri + "IDList=" + note + "\r\n; note\r\n[extra]\nFoo=Bar";
@@ -150,9 +163,6 @@ namespace SteamIcons
             Check(test.Inspect(file,false).Status == "图标为空","empty ICO");
             File.WriteAllBytes(ico,new byte[24]);
             Check(test.Inspect(file,false).Status == "图标损坏","invalid ICO");
-            Check(Files.Protected(Environment.CurrentDirectory) && Files.Protected(AppDomain.CurrentDomain.BaseDirectory),
-                  "working and application directories protected");
-            Check(!Files.Protected(root),"isolated test area");
             for (int version=39; version<=42; version++) AppInfoFixture(root, version);
             HostsTests(root);
             if (args.Length < 2) return;
@@ -179,13 +189,16 @@ namespace SteamIcons
             File.WriteAllText(file,uri);
             Report item = live.Inspect(file,true);
             Console.WriteLine(item.Detail);
-            Check(!item.Failed && item.Status == "已修复" && Steam.IconIssue(new Shortcut(file).Icon)=="","live metadata + CDN");
+            Check(!item.Failed && item.Status == "已修复" && Steam.IconIssue(new Shortcut(file).Icon)=="" &&
+                  Files.Same(Path.GetDirectoryName(new Shortcut(file).Icon),dir) && Directory.GetFiles(root,"*.ico").Length == 0,
+                  "live metadata + CDN stores the icon only in the Steam cache");
             string good = new Shortcut(file).Icon;
             File.WriteAllBytes(good,new byte[]{1,2,3});
             File.SetAttributes(good,FileAttributes.ReadOnly);
             try {
                 item = live.Inspect(file,true);
-                Check(!item.Failed && new Shortcut(file).Icon.StartsWith(cache),"unwritable icon fallback");
+                Check(!item.Failed && Files.Same(Path.GetDirectoryName(new Shortcut(file).Icon),cache) &&
+                      Directory.GetFiles(root,"*.ico").Length == 0, "unwritable icon fallback outside EXE folder");
             } finally { File.SetAttributes(good,FileAttributes.Normal); }
             Environment.SetEnvironmentVariable("HTTPS_PROXY","http://127.0.0.1:1");
             Environment.SetEnvironmentVariable("NO_PROXY","");

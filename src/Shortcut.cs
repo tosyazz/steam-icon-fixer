@@ -69,7 +69,6 @@ namespace SteamIcons
 
         FileStream OpenOriginal()
         {
-            if (Files.Protected(FileName)) throw new IOException("位于程序目录或工作目录，请把工具放在独立文件夹");
             if ((File.GetAttributes(FileName) & FileAttributes.ReadOnly) != 0) throw new IOException("文件只读");
             var f = new FileStream(FileName, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
             try {

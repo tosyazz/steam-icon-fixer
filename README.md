@@ -4,17 +4,19 @@
 
 **[下载 EXE](https://github.com/tosyazz/steam-icon-fixer/releases/latest/download/SteamIconFixer.exe)**　·　**[下载 ZIP](https://github.com/tosyazz/steam-icon-fixer/releases/latest/download/SteamIconFixer.zip)**　·　[校验文件](https://github.com/tosyazz/steam-icon-fixer/releases/latest/download/SHA256SUMS.txt)　·　[最新发布说明](https://github.com/tosyazz/steam-icon-fixer/releases/latest)
 
-v2.0.0 的 EXE 为 **48.5 KiB**，ZIP 为 **26.1 KiB**。任选一种，压缩包中只有同一个 EXE。适用于 Windows 10 / 11，使用 .NET Framework 4.8，免安装。
+v2.0.1 的 EXE 为 **48 KiB**，ZIP 为 **25.9 KiB**。任选一种，压缩包中只有同一个 EXE。适用于 Windows 10 / 11，使用 .NET Framework 4.8，免安装。
 
 ![Steam 图标修复工具的拖放区和一键修复 CDN 按钮](docs/window.png)
 
 ## 拖入快捷方式，修复已有图标
 
-1. 把 `SteamIconFixer.exe` 放进独立文件夹，例如 `下载\SteamIconFixer\`，用普通用户权限双击运行。**要修复桌面图标，请把程序放在桌面以外。** 程序会保护自身目录、当前工作目录及其子目录。
-2. 把一个或多个 Steam 游戏的 `.url` 或 `.lnk` 快捷方式拖进窗口，也可以直接拖到 EXE 上。
+1. `SteamIconFixer.exe` 可以直接放在桌面，双击运行即可。无需单独建文件夹，也无需用管理员权限启动。
+2. 把一个或多个 Steam 游戏的 `.url` 或 `.lnk` 快捷方式拖进窗口，也可以直接拖到 EXE 上。同一目录和子文件夹里的快捷方式都能修复。
 3. 程序原位更新图标，保留游戏启动地址和参数。无需确认，成功不弹窗，窗口保持打开，可继续拖入下一批。未完成的项目和原因会显示在窗口底部。
 
 已有的有效图标会保留。程序会跳过只读、被占用、无法识别游戏或不适合安全写入的文件。请只拖入可信的本地快捷方式，使用 OneDrive 时先等文件同步完成。
+
+程序只处理你拖入的快捷方式，不会在 EXE 旁生成日志、配置文件、备份或图标缓存。
 
 程序优先使用本地图标。需要下载时，会校验 ICO 并优先保存到 Steam 安装目录下的 `steam\games`。该目录不可写时改用 `%LOCALAPPDATA%\SteamIconFixer\icons`。拖放不会修改系统 hosts。
 

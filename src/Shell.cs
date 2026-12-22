@@ -136,13 +136,6 @@ namespace SteamIcons
             } catch (ArgumentException) { return null; }
               catch (PathTooLongException) { return null; }
         }
-        internal static bool Protected(string path)
-        {
-            string full = Path.GetFullPath(path).TrimEnd('\\') + "\\";
-            foreach (string dir in new[] { AppDomain.CurrentDomain.BaseDirectory, Environment.CurrentDirectory })
-                if (full.StartsWith(Path.GetFullPath(dir).TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase)) return true;
-            return false;
-        }
         internal static string Identity(FileStream stream, bool writing)
         {
             Info info;
@@ -152,8 +145,8 @@ namespace SteamIcons
                 var buf = new StringBuilder(32768);
                 uint len = GetFinalPathNameByHandle(stream.SafeFileHandle, buf, (uint)buf.Capacity, 0);
                 if (len <= 4 || len >= buf.Capacity || !buf.ToString().StartsWith(@"\\?\") ||
-                    !Same(buf.ToString(4, (int)len - 4), stream.Name) || Protected(stream.Name))
-                    throw new IOException("位于程序目录、工作目录或重定向路径，已保护");
+                    !Same(buf.ToString(4, (int)len - 4), stream.Name))
+                    throw new IOException("无法确认原文件路径或路径被重定向，已跳过");
             }
             return String.Join("-", info.Volume, info.IdHi, info.IdLo, info.CreatedHi, info.CreatedLo);
         }

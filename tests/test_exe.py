@@ -1,6 +1,7 @@
 """Windows integration tests. Exercise only our executable and disposable shortcuts."""
 import ctypes as C
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -167,5 +168,39 @@ def test():
         finally: close(proc)
         assert proc.returncode == 0 and snapshot()==before and not list(cwd.iterdir())
         print("original file IDs, creation times, settings and clean directories: OK")
+
+        # A portable copy on the simulated desktop should work regardless of the launch directory.
+        portable = dest / EXE.name
+        shutil.copyfile(EXE, portable)
+        games = dest / "游戏"
+        games.mkdir()
+        untouched = dest / "未拖入.url"
+        untouched.write_bytes(source)
+        linked = dest / "硬链接.url"
+        linked.hardlink_to(untouched)
+        def unchanged():
+            return {p.relative_to(base): (p.read_bytes() if p.is_file() else None)
+                    for p in base.rglob("*") if p not in (url, lnk)}
+        for launch_dir in (dest, cwd, base):
+            if launch_dir == cwd:
+                lnk = games / "子目录.lnk"
+            if launch_dir == base:
+                url = games / "子目录.url"
+            ids = reset()
+            tree = unchanged()
+            proc = subprocess.Popen([str(portable), str(url), str(lnk)], cwd=launch_dir)
+            try:
+                h = main_window(proc)
+                completed(proc, h, ids, True)
+                assert unchanged() == tree
+                ids = reset()
+                send_drop(h, [linked, url, lnk])
+                completed(proc, h, ids, True)
+                assert unchanged() == tree
+            finally:
+                if proc.poll() is None: close(proc)
+            assert proc.returncode == 0 and unchanged() == tree
+            print("desktop EXE, same folder and subfolders, no extra files, hard links intact:",
+                  launch_dir.relative_to(base), "OK", flush=True)
 
 if __name__ == "__main__": test()

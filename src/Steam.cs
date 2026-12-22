@@ -82,7 +82,11 @@ namespace SteamIcons
 
         static void Save(string path, byte[] data)
         {
-            if (Files.Protected(path) || Files.Local(path) == null) throw new IOException("目录受保护");
+            // Only generated icons must stay out of the EXE folder. Dropped shortcuts can live there.
+            path = Files.Local(path, false);
+            if (path == null || Files.Same(Path.GetDirectoryName(path).TrimEnd('\\'),
+                                           AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\')))
+                throw new IOException("无法在该目录保存图标");
             for (var dir = Directory.GetParent(path); dir != null; dir = dir.Parent)
                 if (dir.Exists && (dir.Attributes & FileAttributes.ReparsePoint) != 0)
                     throw new IOException("图标目录被重定向");
