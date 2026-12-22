@@ -10,7 +10,16 @@ New-Item -ItemType Directory -Path $dir -Force | Out-Null
 $file = Join-Path $dir $exe.Name
 Copy-Item -LiteralPath $exe.FullName -Destination $file -Force
 $zip = Join-Path $dir 'SteamIconFixer.zip'
-Compress-Archive -LiteralPath $file -DestinationPath $zip -CompressionLevel Optimal -Force
+if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$level = if ([Enum]::IsDefined([System.IO.Compression.CompressionLevel], 'SmallestSize')) {
+    [System.IO.Compression.CompressionLevel]::SmallestSize
+} else {
+    [System.IO.Compression.CompressionLevel]::Optimal
+}
+$pack = [System.IO.Compression.ZipFile]::Open($zip, [System.IO.Compression.ZipArchiveMode]::Create)
+try { [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($pack, $file, $exe.Name, $level) | Out-Null }
+finally { $pack.Dispose() }
 $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
 try {
     if ($archive.Entries.Count -ne 1 -or $archive.Entries[0].FullName -ne $exe.Name) {

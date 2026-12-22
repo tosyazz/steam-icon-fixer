@@ -1,8 +1,6 @@
 using System;
 using System.IO;
 using System.Text;
-using System.Text.RegularExpressions;
-using System.Collections.Generic;
 
 namespace SteamIcons
 {
@@ -11,7 +9,18 @@ namespace SteamIcons
     {
         internal string Key = "";
         internal bool Invalid;
-        internal static bool IsKey(string s) { return s != null && Regex.IsMatch(s, @"\A[a-fA-F0-9]{40}\z"); }
+        int commonId, iconId;
+
+        internal static bool IsKey(string s)
+        {
+            if (s == null || s.Length != 40) return false;
+            for (int i = 0; i < 40; i++) {
+                char c = s[i];
+                if ((uint)(c - '0') > 9 && (uint)((c | 32) - 'a') > 5) return false;
+            }
+            return true;
+        }
+
         internal static uint Shard(uint id)
         {
             unchecked {
@@ -20,46 +29,60 @@ namespace SteamIcons
                 return (h ^ (h >> 16)) & 255;
             }
         }
+
         internal AppInfo(string root, uint id)
         {
             if (root == null) return;
             string cache = Path.Combine(root, "appcache");
-            string part = Path.Combine(cache, "appinfo", "appinfo_" + Shard(id).ToString("x2") + ".vdf");
-            foreach (string file in new[] { part, Path.Combine(cache,"appinfo.vdf") }) {
+            foreach (string file in new[] { Path.Combine(cache, @"appinfo\appinfo_" + Shard(id).ToString("x2") + ".vdf"),
+                                            Path.Combine(cache, "appinfo.vdf") }) {
                 if (!File.Exists(file)) continue;
                 try {
                     using (var f = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                     using (var r = new BinaryReader(f)) {
                         uint magic = r.ReadUInt32(); r.ReadUInt32();
-                        if (magic == 0x0756442a) ReadShard(r,id);
-                        else if (magic >= 0x07564427 && magic <= 0x07564429) ReadOld(r,id,magic & 255);
-                        else throw new InvalidDataException("版本不支持");
+                        if (magic == 0x0756442a) ReadShard(r, id);
+                        else if (magic >= 0x07564427 && magic <= 0x07564429) ReadOld(r, id, magic & 255);
+                        else throw new InvalidDataException();
                     }
                     if (Key != "") break;
                 } catch (Exception) { Invalid = true; }
             }
         }
+
         static byte[] Block(BinaryReader r, long size)
         {
-            if (size < 0 || size > (64 << 20)) throw new InvalidDataException("数据块异常");
+            if (size < 0 || size > (64 << 20)) throw new InvalidDataException();
             byte[] buf = r.ReadBytes((int)size);
-            if (buf.Length != size) throw new EndOfStreamException();
+            if (buf.Length != size) throw new InvalidDataException();
             return buf;
         }
-        static string Str(byte[] data, ref int p)
+
+        static bool Match(byte[] data, int start, int len, string target)
         {
-            int start = p;
-            p = Array.IndexOf(data, (byte)0, start);
-            if (p < 0) throw new InvalidDataException();
-            return Encoding.UTF8.GetString(data, start, p++ - start);
+            if (len != target.Length) return false;
+            for (int i = 0; i < len; i++) if ((data[start + i] | 32) != target[i]) return false;
+            return true;
         }
-        static string[] Keys(byte[] data, uint count)
+
+        static int Zero(byte[] data, int p)
+        {
+            int end = Array.IndexOf(data, (byte)0, p);
+            if (end < 0) throw new InvalidDataException();
+            return end;
+        }
+
+        void ScanKeys(byte[] data, uint count)
         {
             if (count > 2000000 || count > data.Length) throw new InvalidDataException();
-            string[] keys = new string[count];
+            commonId = iconId = -1;
             int p = 0;
-            for (int i = 0; i < keys.Length; ++i) keys[i] = Str(data, ref p);
-            return keys;
+            for (int i = 0; i < (int)count; ++i) {
+                int end = Zero(data, p);
+                if (Match(data, p, end - p, "common")) commonId = i;
+                else if (Match(data, p, end - p, "clienticon")) iconId = i;
+                p = end + 1;
+            }
         }
 
         void ReadShard(BinaryReader r, uint id)
@@ -76,9 +99,9 @@ namespace SteamIcons
                     throw new InvalidDataException();
                 if (n == id) {
                     r.BaseStream.Position = 44L + indexSize;
-                    var keys = Keys(Block(r, keySize), nKeys);
+                    ScanKeys(Block(r, keySize), nKeys);
                     r.BaseStream.Position = start + offset + 20;
-                    Parse(Block(r, length - 20L), keys);
+                    Parse(Block(r, length - 20L), (int)nKeys);
                     return;
                 }
                 r.BaseStream.Position += summary;
@@ -98,42 +121,54 @@ namespace SteamIcons
                 int skip = version >= 40 ? 60 : 40;
                 r.BaseStream.Position += skip;
                 byte[] data = Block(r, length - skip);
-                string[] keys = null;
+                int nKeys = -1;
                 if (version == 41) {
                     r.BaseStream.Position = table;
                     uint count = r.ReadUInt32();
-                    keys = Keys(Block(r, r.BaseStream.Length - table - 4), count);
+                    ScanKeys(Block(r, r.BaseStream.Length - table - 4), count);
+                    nKeys = (int)count;
                 }
-                Parse(data, keys);
+                Parse(data, nKeys);
                 return;
             }
         }
 
-        void Parse(byte[] data, string[] keys)
+        void Parse(byte[] data, int keyCount)
         {
-            int p = 0;
-            var stack = new Stack<string>();
+            int p = 0, depth = 0;
+            bool[] stack = new bool[129];
             while (p < data.Length) {
                 int kind = data[p++];
                 if (kind == 8) {
-                    if (stack.Count == 0 || stack.Pop() == "common") break;
+                    if (depth == 0 || stack[--depth]) break;
                     continue;
                 }
-                string key;
-                if (keys == null) key = Str(data, ref p);
-                else { key = keys[BitConverter.ToUInt32(data,p)]; p += 4; }
-                key = key.ToLowerInvariant();
+                bool isCommon, isIcon;
+                if (keyCount < 0) {
+                    int end = Zero(data, p);
+                    isCommon = Match(data, p, end - p, "common");
+                    isIcon = Match(data, p, end - p, "clienticon");
+                    p = end + 1;
+                } else {
+                    if (p + 4 > data.Length) throw new InvalidDataException();
+                    uint idx = BitConverter.ToUInt32(data, p);
+                    p += 4;
+                    if (idx >= (uint)keyCount) throw new InvalidDataException();
+                    isCommon = (int)idx == commonId;
+                    isIcon = (int)idx == iconId;
+                }
                 if (kind == 0) {
-                    if (stack.Count > 128) throw new InvalidDataException();
-                    stack.Push(key);
+                    if (depth > 128) throw new InvalidDataException();
+                    stack[depth++] = isCommon;
                 } else if (kind == 1) {
-                    string value = Str(data, ref p);
-                    if (key == "clienticon" && stack.Count > 0 && stack.Peek() == "common" && IsKey(value)) {
-                        Key = value.ToLowerInvariant();
-                        return;
+                    int end = Zero(data, p);
+                    if (isIcon && depth > 0 && stack[depth - 1] && end - p == 40) {
+                        string value = Encoding.UTF8.GetString(data, p, 40);
+                        if (IsKey(value)) { Key = value.ToLowerInvariant(); return; }
                     }
+                    p = end + 1;
                 } else if (kind == 5) {
-                    while (p+1 < data.Length && BitConverter.ToUInt16(data,p) != 0) p += 2;
+                    while (p + 1 < data.Length && BitConverter.ToUInt16(data, p) != 0) p += 2;
                     p += 2;
                 } else if (kind == 7 || kind == 10) p += 8;
                 else if (kind >= 2 && kind <= 6) p += 4;

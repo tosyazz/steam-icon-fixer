@@ -65,6 +65,20 @@ namespace SteamIcons
                   "reject private, reserved and malformed candidates");
         }
 
+        static void ParserTests()
+        {
+            const string hash = "f568912870a4684f9ec76277a1a404dda6bab213";
+            Check(Shortcut.ParseId("steam://rungameid/440", null) == 440, "ParseId rungameid");
+            Check(Shortcut.ParseId("STEAM://RUN/440/?x=1", null) == 440, "ParseId run with query");
+            Check(Shortcut.ParseId(@"C:\Steam\steam.exe", "\"-applaunch\" \"440\" -novid") == 440, "ParseId quoted applaunch");
+            Check(Shortcut.ParseId(@"C:\Windows\explorer.exe", "\"steam://rungameid/440\"") == 440, "ParseId explorer uri");
+            bool conflict = false;
+            try { Shortcut.ParseId(@"C:\Steam\steam.exe", "-applaunch 440 -applaunch 570"); }
+            catch (InvalidDataException) { conflict = true; }
+            Check(conflict, "ParseId rejects conflicting AppIDs");
+            Check(AppInfo.IsKey(hash) && !AppInfo.IsKey(hash.Substring(0, 39)) && !AppInfo.IsKey(hash.Replace('f', 'g')), "AppInfo.IsKey");
+        }
+
         static void AppInfoFixture(string root, int version)
         {
             const uint id = 440;
@@ -165,6 +179,7 @@ namespace SteamIcons
             Check(test.Inspect(file,false).Status == "图标损坏","invalid ICO");
             for (int version=39; version<=42; version++) AppInfoFixture(root, version);
             HostsTests(root);
+            ParserTests();
             if (args.Length < 2) return;
             Check(Network.Nodes.Any(CdnProbe.Healthy),"live Steam CDN probe");
             Check(Network.Nodes.Any(host=>CdnProbe.Alternative(host)!=null),"live alternate via DoH, TLS and known ICO");

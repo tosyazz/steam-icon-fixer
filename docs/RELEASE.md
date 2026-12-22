@@ -1,15 +1,16 @@
-## v2.0.1 可以直接放在桌面使用
+## v2.0.2 性能优化、体积压缩与稳定性修复
 
-修复了 EXE 与快捷方式位于同一目录时无法更新图标的问题。现在把 `SteamIconFixer.exe` 放在桌面，直接将一个或多个 Steam 游戏快捷方式拖到 EXE 或窗口上即可。桌面子文件夹里的快捷方式也能修复。
+优化了代码结构与运行性能，移除 `System.Core`（LINQ）和正则依赖及全部编译器闭包类，精简程序清单并改进 ZIP 压缩级别。
 
-- 只处理拖入的 `.url` 和 `.lnk`，无需确认，成功不弹窗，窗口保持打开。
-- EXE 旁不会生成日志、配置、备份或图标缓存。下载的图标优先存入 Steam 的 `steam\games`，不可写时改用 `%LOCALAPPDATA%\SteamIconFixer\icons`。
-- 继续保护只读文件、硬链接、重定向路径和处理期间被其他程序修改的文件。原有的 CDN 修复和还原功能保持不变。
+- **体积更小**：EXE 从 48 KiB 降至 **46 KiB**（47,104 字节），ZIP 从 25.9 KiB 降至 **24.6 KiB**。
+- **探测与下载更快**：CDN 备用节点改为 DoH 与 TLS+SHA-256 并发竞速早停，改用受控后台线程避免阻塞线程池；批量下载优先复用最近可用节点与连接，缓存代理配置，按 AppID 缓存 `clienticon` 并避免解码整张 `appinfo` 字符串表。
+- **稳定性修复**：`hosts` 映射改为线程安全按需检查，管理员模式下保留完整 `hosts` 诊断提示；修复复查 DNS 时的重试异常处理，以及窗口关闭时的字体资源释放顺序。
+- 原有桌面拖放、原位更新、不生成额外文件及可还原 CDN 修复等安全机制保持不变。
 
 ### 下载与升级
 
-[下载 EXE（48 KiB）](https://github.com/tosyazz/steam-icon-fixer/releases/download/v2.0.1/SteamIconFixer.exe)　·　[下载 ZIP（25.9 KiB）](https://github.com/tosyazz/steam-icon-fixer/releases/download/v2.0.1/SteamIconFixer.zip)　·　[校验文件](https://github.com/tosyazz/steam-icon-fixer/releases/download/v2.0.1/SHA256SUMS.txt)
+[下载 EXE（46 KiB）](https://github.com/tosyazz/steam-icon-fixer/releases/download/v2.0.2/SteamIconFixer.exe)　·　[下载 ZIP（24.6 KiB）](https://github.com/tosyazz/steam-icon-fixer/releases/download/v2.0.2/SteamIconFixer.zip)　·　[校验文件](https://github.com/tosyazz/steam-icon-fixer/releases/download/v2.0.2/SHA256SUMS.txt)
 
-两种下载方式任选其一，ZIP 中只有同一个 EXE。已使用 v2.0.0 的用户关闭旧程序后替换 EXE 即可。
+两种下载方式任选其一，ZIP 中只有同一个 EXE。已使用 v2.0.x 的用户关闭旧程序后替换 EXE 即可。
 
-适用于 Windows 10 / 11，使用 .NET Framework 4.8。程序未签名。[查看使用说明和校验方法](https://github.com/tosyazz/steam-icon-fixer/blob/v2.0.1/README.md)
+适用于 Windows 10 / 11，使用 .NET Framework 4.8。程序未签名。[查看使用说明和校验方法](https://github.com/tosyazz/steam-icon-fixer/blob/v2.0.2/README.md)

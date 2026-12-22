@@ -26,7 +26,7 @@
 
 ## 发布
 
-1. 核对 `ProductInfo.Version` 与[发布说明](RELEASE.md)中的版本、链接及体积。本次发布的标签为 `v2.0.1`。
+1. 核对 `ProductInfo.Version` 与[发布说明](RELEASE.md)中的版本、链接及体积。本次发布的标签为 `v2.0.2`。
 2. 运行 `.\release.ps1`。它会编译程序、执行离线测试、压缩单个 EXE，并校验压缩包中的 EXE 与原文件一致。`release\v版本号\` 中会生成 `SteamIconFixer.exe`、`SteamIconFixer.zip` 和 `SHA256SUMS.txt`。三份文件必须来自同一次构建。
 3. 提交源码、文档、许可证、测试和工作流。生成目录、压缩包与 EXE 由 `.gitignore` 排除。确认提交已通过 Windows 工作流。
 4. 在 GitHub 的 Releases 页面为该提交创建版本标签和发布草稿，填写中文标题与发布说明，上传三个附件。核对版本和文件后再发布。详见 [GitHub 发布指南](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository)。

@@ -1,7 +1,6 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
-using System.Linq;
-using System.Text.RegularExpressions;
 using Microsoft.Win32;
 
 namespace SteamIcons
@@ -11,16 +10,15 @@ namespace SteamIcons
         internal string Path, Status, Detail, Candidate, Key;
         internal bool CanFix, Failed;
         internal Shortcut Item;
-        internal Report(string path)
-        {
-            Path = path;
-        }
+        internal Report(string path) { Path = path; }
     }
 
     sealed class Steam
     {
         readonly Network network;
         readonly string root, games, cache;
+        readonly Dictionary<string, string> keyCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
         internal static string Reg(string path, string name = "")
         {
             try { return Registry.GetValue(path, name, null) as string; }
@@ -31,12 +29,12 @@ namespace SteamIcons
         internal static string Find()
         {
             foreach (var name in new[] {
-                Reg(@"HKEY_CURRENT_USER\Software\Valve\Steam","SteamPath"),
-                Reg(@"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Valve\Steam","InstallPath"),
-                Reg(@"HKEY_LOCAL_MACHINE\SOFTWARE\Valve\Steam","InstallPath"),
+                Reg(@"HKEY_CURRENT_USER\Software\Valve\Steam", "SteamPath"),
+                Reg(@"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+                Reg(@"HKEY_LOCAL_MACHINE\SOFTWARE\Valve\Steam", "InstallPath"),
                 @"%ProgramFiles(x86)%\Steam" }) {
                 string dir = Files.Local(name);
-                if (dir != null && File.Exists(Path.Combine(dir,"steam.exe"))) return dir;
+                if (dir != null && File.Exists(Path.Combine(dir, "steam.exe"))) return dir;
             }
             return null;
         }
@@ -45,21 +43,24 @@ namespace SteamIcons
         {
             network = new Network(direct);
             root = steamRoot ?? Find();
-            games = root != null ? Path.Combine(root,"steam","games") : null;
+            games = root != null ? Path.Combine(root, @"steam\games") : null;
             cache = fallback ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                                             "SteamIconFixer","icons");
+                                             @"SteamIconFixer\icons");
         }
 
-        internal static bool ValidIcon(byte[] b)
+        internal static bool ValidIcon(byte[] b) { return b != null && ValidIcon(b, 0, b.Length); }
+
+        internal static bool ValidIcon(byte[] b, int offset, int length)
         {
-            if (b.Length < 22 || BitConverter.ToUInt32(b,0) != 65536) return false;
-            int count = BitConverter.ToUInt16(b,4), end = 6 + 16 * count;
-            if (count == 0 || count > 512 || b.Length < end) return false;
+            if (length < 22 || BitConverter.ToUInt32(b, offset) != 65536) return false;
+            int count = BitConverter.ToUInt16(b, offset + 4), end = 6 + 16 * count;
+            if (count == 0 || count > 512 || length < end) return false;
             for (int i = 14; i < end; i += 16) {
-                uint size = BitConverter.ToUInt32(b,i), pos = BitConverter.ToUInt32(b,i+4);
-                if (size < 12 || pos < end || pos + (long)size > b.Length) return false;
-                if (BitConverter.ToUInt64(b,(int)pos) == 0x0a1a0a0d474e5089UL) continue;
-                uint hdr = BitConverter.ToUInt32(b,(int)pos);
+                uint size = BitConverter.ToUInt32(b, offset + i), pos = BitConverter.ToUInt32(b, offset + i + 4);
+                if (size < 12 || pos < end || pos + (long)size > length) return false;
+                int at = offset + (int)pos;
+                if (BitConverter.ToUInt64(b, at) == 0x0a1a0a0d474e5089UL) continue;
+                uint hdr = BitConverter.ToUInt32(b, at);
                 if (hdr > size || !(hdr == 12 || hdr == 40 || hdr == 52 || hdr == 56 || hdr == 64 || hdr == 108 || hdr == 124))
                     return false;
             }
@@ -70,11 +71,11 @@ namespace SteamIcons
         {
             if (path == null) return "图标路径无效";
             if (!File.Exists(path)) return "图标文件缺失";
-            if (!Files.Same(Path.GetExtension(path),".ico")) return "非 ICO 图标";
+            if (!Files.Same(Path.GetExtension(path), ".ico")) return "非 ICO 图标";
             try {
                 using (var f = File.OpenRead(path)) {
                     if (f.Length == 0) return "图标为空";
-                    return ValidIcon(Files.Read(f,Files.MaxIcon)) ? "" : "图标损坏";
+                    return ValidIcon(Files.Read(f, Files.MaxIcon)) ? "" : "图标损坏";
                 }
             } catch (IOException) { return "图标不可读或过大"; }
               catch (UnauthorizedAccessException) { return "图标访问受限"; }
@@ -84,25 +85,25 @@ namespace SteamIcons
         {
             // Only generated icons must stay out of the EXE folder. Dropped shortcuts can live there.
             path = Files.Local(path, false);
-            if (path == null || Files.Same(Path.GetDirectoryName(path).TrimEnd('\\'),
-                                           AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\')))
+            string parent = path != null ? Path.GetDirectoryName(path) : null;
+            if (parent == null || Files.Same(parent.TrimEnd('\\'), AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\')))
                 throw new IOException("无法在该目录保存图标");
-            for (var dir = Directory.GetParent(path); dir != null; dir = dir.Parent)
-                if (dir.Exists && (dir.Attributes & FileAttributes.ReparsePoint) != 0)
+            for (string dir = parent; dir != null; dir = Path.GetDirectoryName(dir))
+                if (Directory.Exists(dir) && (File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0)
                     throw new IOException("图标目录被重定向");
-            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            Directory.CreateDirectory(parent);
             if (IconIssue(path) == "") return;
-            using (var f = new FileStream(path,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.Read)) {
+            using (var f = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read)) {
                 Files.Identity(f, true);
                 var old = Files.Read(f, Files.MaxIcon);
-                if (!ValidIcon(old)) Files.Commit(f,old,data);
+                if (!ValidIcon(old)) Files.Commit(f, old, data);
             }
         }
 
         string Locate(Report r)
         {
             foreach (var key in new[] { r.Key, r.Item.Id.ToString() }) {
-                if (String.IsNullOrEmpty(key)) continue;
+                if (key == null || key.Length == 0) continue;
                 foreach (string dir in new[] { games, cache }) {
                     if (dir == null) continue;
                     string p = Path.Combine(dir, key + ".ico");
@@ -117,6 +118,7 @@ namespace SteamIcons
             if (r.Candidate != null && IconIssue(r.Candidate) == "") return r.Candidate;
             if (r.Candidate != null) throw new IOException("候选图标已变化，请重新拖入");
             byte[] bytes = network.Download(r.Item.Id, ref r.Key);
+            keyCache[r.Item.Id.ToString()] = r.Key;
             string name = r.Key + ".ico";
             if (games != null) {
                 try {
@@ -124,7 +126,7 @@ namespace SteamIcons
                     Save(dest, bytes);
                     return dest;
                 } catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
+                  catch (UnauthorizedAccessException) { }
             }
             string file = Path.Combine(cache, name);
             Save(file, bytes);
@@ -138,9 +140,12 @@ namespace SteamIcons
                 var item = r.Item = new Shortcut(path);
                 string old = Files.Local(item.Icon);
                 string issue = IconIssue(old);
-                if (issue == "非 ICO 图标" && Regex.IsMatch(old, @"\.(exe|dll|icl)$", RegexOptions.IgnoreCase)) {
-                    r.Status = "保留自定义图标";
-                    return r;
+                if (issue == "非 ICO 图标") {
+                    string ext = Path.GetExtension(old);
+                    if (Files.Same(ext, ".exe") || Files.Same(ext, ".dll") || Files.Same(ext, ".icl")) {
+                        r.Status = "保留自定义图标";
+                        return r;
+                    }
                 }
                 if (issue == "" && item.Index == "0" && !item.Duplicate) {
                     r.Status = "正常";
@@ -149,10 +154,18 @@ namespace SteamIcons
                 }
                 if (issue == "") r.Candidate = old;
                 else {
-                    r.Key = new AppInfo(root, item.Id).Key;
+                    string idStr = item.Id.ToString();
+                    if (!keyCache.TryGetValue(idStr, out r.Key))
+                        keyCache[idStr] = r.Key = new AppInfo(root, item.Id).Key;
                     if (r.Key == "") {
-                        var match = Regex.Match(item.Icon.Trim('"'), @"(?:^|[\\/])([a-fA-F0-9]{40})\.ico$", RegexOptions.IgnoreCase);
-                        if (match.Success) r.Key = match.Groups[1].Value.ToLowerInvariant();
+                        string rawIcon = item.Icon.Trim('"');
+                        if (rawIcon.Length >= 44 && rawIcon.EndsWith(".ico", StringComparison.OrdinalIgnoreCase)) {
+                            int cut = rawIcon.Length - 44;
+                            if (cut == 0 || rawIcon[cut - 1] == '\\' || rawIcon[cut - 1] == '/') {
+                                string stem = rawIcon.Substring(cut, 40);
+                                if (AppInfo.IsKey(stem)) r.Key = stem.ToLowerInvariant();
+                            }
+                        }
                     }
                     r.Candidate = Locate(r);
                 }

@@ -15,6 +15,6 @@ namespace SteamIcons
 {
     internal static class ProductInfo
     {
-        internal const string Version = "2.0.1";
+        internal const string Version = "2.0.2";
     }
 }

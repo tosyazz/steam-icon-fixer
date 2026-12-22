@@ -4,7 +4,7 @@
 
 **[下载 EXE](https://github.com/tosyazz/steam-icon-fixer/releases/latest/download/SteamIconFixer.exe)**　·　**[下载 ZIP](https://github.com/tosyazz/steam-icon-fixer/releases/latest/download/SteamIconFixer.zip)**　·　[校验文件](https://github.com/tosyazz/steam-icon-fixer/releases/latest/download/SHA256SUMS.txt)　·　[最新发布说明](https://github.com/tosyazz/steam-icon-fixer/releases/latest)
 
-v2.0.1 的 EXE 为 **48 KiB**，ZIP 为 **25.9 KiB**。任选一种，压缩包中只有同一个 EXE。适用于 Windows 10 / 11，使用 .NET Framework 4.8，免安装。
+v2.0.2 的 EXE 为 **46 KiB**，ZIP 为 **24.6 KiB**。任选一种，压缩包中只有同一个 EXE。适用于 Windows 10 / 11，使用 .NET Framework 4.8，免安装。
 
 ![Steam 图标修复工具的拖放区和一键修复 CDN 按钮](docs/window.png)
 

@@ -1,9 +1,7 @@
 using System;
-using System.Text;
-using System.Text.RegularExpressions;
-using System.Linq;
-using System.IO;
 using System.Collections.Generic;
+using System.IO;
+using System.Text;
 
 namespace SteamIcons
 {
@@ -16,28 +14,66 @@ namespace SteamIcons
         byte[] raw;
         UrlFile url;
 
-        static uint ParseId(string target, string args)
+        static string SteamUriId(string s)
         {
-            const string uri = @"^steam://(?:rungameid|run)/([0-9]{1,10})(?=$|[/?#])";
-            const RegexOptions opt = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
-            var matches = new HashSet<string>();
-            var m = Regex.Match(target.Trim().Trim('"'), uri, opt);
-            if (m.Success) matches.Add(m.Groups[1].Value);
+            int pos = s.StartsWith("steam://rungameid/", StringComparison.OrdinalIgnoreCase) ? 18 :
+                      s.StartsWith("steam://run/", StringComparison.OrdinalIgnoreCase) ? 12 : -1;
+            if (pos < 0) return null;
+            int end = pos;
+            while (end < s.Length && (uint)(s[end] - '0') <= 9) end++;
+            int len = end - pos;
+            return len >= 1 && len <= 10 && (end == s.Length || s[end] == '/' || s[end] == '?' || s[end] == '#')
+                ? s.Substring(pos, len) : null;
+        }
+
+        static void Add(string v, ref string found, ref bool conflict)
+        {
+            if (v == null) return;
+            if (found == null) found = v;
+            else if (found != v) conflict = true;
+        }
+
+        static string Strip1(string s)
+        {
+            if (s.Length > 0 && s[0] == '"') s = s.Substring(1);
+            return s.Length > 0 && s[s.Length - 1] == '"' ? s.Substring(0, s.Length - 1) : s;
+        }
+
+        internal static uint ParseId(string target, string args)
+        {
+            string found = null;
+            bool conflict = false;
+            Add(SteamUriId(target.Trim().Trim('"')), ref found, ref conflict);
             if (args != null) {
                 string exe = Path.GetFileName(target.Trim('"'));
-                if (Files.Same(exe, "steam.exe")) {
-                    foreach (Match a in Regex.Matches(args, @"(?<!\S)""?-applaunch""?\s+""?([0-9]{1,10})""?(?=\s|$)", opt))
-                        matches.Add(a.Groups[1].Value);
+                bool isSteam = Files.Same(exe, "steam.exe");
+                if (isSteam) {
+                    string[] toks = args.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+                    for (int i = 0; i + 1 < toks.Length; i++) {
+                        if (!Files.Same(Strip1(toks[i]), "-applaunch")) continue;
+                        string b = Strip1(toks[i + 1]);
+                        bool ok = b.Length >= 1 && b.Length <= 10;
+                        for (int j = 0; ok && j < b.Length; j++) ok = (uint)(b[j] - '0') <= 9;
+                        if (ok) Add(b, ref found, ref conflict);
+                    }
                 }
-                if (Files.Same(exe, "steam.exe") || Files.Same(exe, "explorer.exe")) {
-                    foreach (Match part in Regex.Matches(args, @"""[^""]*""|\S+")) {
-                        m = Regex.Match(part.Value.Trim('"'), uri, opt);
-                        if (m.Success) matches.Add(m.Groups[1].Value);
+                if (isSteam || Files.Same(exe, "explorer.exe")) {
+                    for (int i = 0; i < args.Length; ) {
+                        while (i < args.Length && Char.IsWhiteSpace(args[i])) i++;
+                        if (i >= args.Length) break;
+                        int start = i, close = args[i] == '"' ? args.IndexOf('"', i + 1) : -1;
+                        string tok;
+                        if (close >= 0) { tok = args.Substring(start + 1, close - start - 1); i = close + 1; }
+                        else {
+                            while (i < args.Length && !Char.IsWhiteSpace(args[i])) i++;
+                            tok = args.Substring(start, i - start).Trim('"');
+                        }
+                        Add(SteamUriId(tok), ref found, ref conflict);
                     }
                 }
             }
             uint id;
-            if (matches.Count != 1 || !UInt32.TryParse(matches.First(), out id) || id == 0)
+            if (conflict || found == null || !UInt32.TryParse(found, out id) || id == 0)
                 throw new InvalidDataException("非 Steam 游戏快捷方式或 AppID 不明确");
             return id;
         }
@@ -72,7 +108,7 @@ namespace SteamIcons
             if ((File.GetAttributes(FileName) & FileAttributes.ReadOnly) != 0) throw new IOException("文件只读");
             var f = new FileStream(FileName, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
             try {
-                if (Files.Identity(f, true) != identity || !Files.Read(f, Files.MaxLink).SequenceEqual(raw))
+                if (Files.Identity(f, true) != identity || !Files.Equal(Files.Read(f, Files.MaxLink), raw))
                     throw new IOException("快捷方式已变化，请重新拖入");
                 return f;
             } catch { f.Dispose(); throw; }
@@ -99,58 +135,61 @@ namespace SteamIcons
         internal string Target, Icon = "", Index = "";
         internal bool Duplicate;
         readonly List<string> lines = new List<string>();
-        readonly Dictionary<int, string> fields = new Dictionary<int, string>();
+        readonly List<int> fields = new List<int>();
+        bool hasIcon, hasIndex, ascii = true;
         Encoding encoding;
         int end;
         string eol = "\r\n";
-        bool ascii;
 
         internal UrlFile(byte[] data)
         {
-            ascii = data.All(b => b < 128);
+            for (int i = 0; i < data.Length; i++) if (data[i] >= 128) { ascii = false; break; }
             int offset = 0;
-            if (data.Take(3).SequenceEqual(new byte[]{239,187,191})) { encoding = new UTF8Encoding(true, true); offset = 3; }
-            else if (data.Take(2).SequenceEqual(new byte[]{255,254})) { encoding = new UnicodeEncoding(false,true,true); offset = 2; }
-            else if (data.Take(2).SequenceEqual(new byte[]{254,255})) { encoding = new UnicodeEncoding(true,true,true); offset = 2; }
-            else if (data.Length >= 2 && data[0] == 91 && data[1] == 0) encoding = new UnicodeEncoding(false,false,true);
-            else encoding = new UTF8Encoding(false,true);
+            if (data.Length >= 3 && data[0] == 239 && data[1] == 187 && data[2] == 191) { encoding = new UTF8Encoding(true, true); offset = 3; }
+            else if (data.Length >= 2 && data[0] == 255 && data[1] == 254) { encoding = new UnicodeEncoding(false, true, true); offset = 2; }
+            else if (data.Length >= 2 && data[0] == 254 && data[1] == 255) { encoding = new UnicodeEncoding(true, true, true); offset = 2; }
+            else if (data.Length >= 2 && data[0] == 91 && data[1] == 0) encoding = new UnicodeEncoding(false, false, true);
+            else encoding = new UTF8Encoding(false, true);
             string text;
             try { text = encoding.GetString(data, offset, data.Length - offset); }
             catch (DecoderFallbackException) {
                 if (offset != 0) throw;
                 encoding = Encoding.GetEncoding(Encoding.Default.CodePage, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
                 text = encoding.GetString(data);
-                if (!data.SequenceEqual(encoding.GetBytes(text))) throw new InvalidDataException("无法无损识别编码");
+                if (!Files.Equal(data, encoding.GetBytes(text))) throw new InvalidDataException("无法无损识别编码");
             }
-            if (text.Contains("\0")) throw new InvalidDataException("无效 URL 文件");
+            if (text.IndexOf('\0') >= 0) throw new InvalidDataException("无效 URL 文件");
             bool inside = false, found = false;
-            foreach (Match row in Regex.Matches(text, @"[^\r\n]*(?:\r\n|\r|\n|$)")) {
-                if (row.Length == 0) continue;
+            for (int i = 0; i < text.Length; ) {
+                int start = i;
+                while (i < text.Length && text[i] != '\r' && text[i] != '\n') i++;
+                if (i < text.Length) i += (text[i] == '\r' && i + 1 < text.Length && text[i + 1] == '\n') ? 2 : 1;
                 int pos = lines.Count;
-                lines.Add(row.Value);
-                string body = row.Value.TrimEnd('\r','\n');
-                Match header = Regex.Match(body, @"^\s*\[([^\]]+)\]\s*(?:[;#].*)?$");
-                if (header.Success) {
-                    if (inside) end = pos;
-                    inside = Files.Same(header.Groups[1].Value.Trim(), "InternetShortcut");
-                    if (inside && found) throw new InvalidDataException("重复的 InternetShortcut 节");
-                    found |= inside;
-                    continue;
+                string row = text.Substring(start, i - start), body = row.TrimEnd('\r', '\n'), trimmed = body.Trim();
+                lines.Add(row);
+                int close = trimmed.Length > 2 && trimmed[0] == '[' ? trimmed.IndexOf(']') : -1;
+                if (close > 1) {
+                    string tail = trimmed.Substring(close + 1).TrimStart();
+                    if (tail.Length == 0 || tail[0] == ';' || tail[0] == '#') {
+                        if (inside) end = pos;
+                        inside = Files.Same(trimmed.Substring(1, close - 1).Trim(), "InternetShortcut");
+                        if (inside && found) throw new InvalidDataException("重复的 InternetShortcut 节");
+                        found |= inside;
+                        continue;
+                    }
                 }
                 if (!inside) continue;
                 int eq = body.IndexOf('=');
                 if (eq < 0) continue;
-                string key = body.Substring(0, eq).Trim().ToLowerInvariant();
-                string value = body.Substring(eq + 1).Trim();
-                if (key == "url") {
+                string key = body.Substring(0, eq).Trim(), value = body.Substring(eq + 1).Trim();
+                if (Files.Same(key, "url")) {
                     if (Target != null) throw new InvalidDataException("存在多个 URL");
                     Target = value;
-                    if (body.Length < row.Length) eol = row.Value.Substring(body.Length);
-                } else if (key == "iconfile" || key == "iconindex") {
-                    if (fields.ContainsValue(key)) Duplicate = true;
-                    fields.Add(pos, key);
-                    if (key == "iconfile") Icon = value;
-                    else Index = value;
+                    if (body.Length < row.Length) eol = row.Substring(body.Length);
+                } else if (Files.Same(key, "iconfile")) {
+                    Duplicate |= hasIcon; hasIcon = true; fields.Add((pos << 1) | 1); Icon = value;
+                } else if (Files.Same(key, "iconindex")) {
+                    Duplicate |= hasIndex; hasIndex = true; fields.Add(pos << 1); Index = value;
                 }
             }
             if (inside) end = lines.Count;
@@ -159,27 +198,33 @@ namespace SteamIcons
 
         internal byte[] Update(string icon)
         {
-            var output = new List<string>(lines);
-            foreach (var pair in fields) {
-                string line = lines[pair.Key];
-                int i = line.IndexOf('=') + 1;
-                while (i < line.Length && (line[i] == ' ' || line[i] == '\t')) i++;
-                output[pair.Key] = line.Substring(0,i) + (pair.Value == "iconfile" ? icon : "0")
-                    + line.Substring(line.TrimEnd('\r','\n').Length);
+            string extra = (hasIcon ? "" : "IconFile=" + icon + eol) + (hasIndex ? "" : "IconIndex=0" + eol);
+            var sb = new StringBuilder(256);
+            int fi = 0;
+            for (int pos = 0; pos < lines.Count; pos++) {
+                if (pos == end && extra != "") {
+                    if (sb.Length > 0 && sb[sb.Length - 1] != '\r' && sb[sb.Length - 1] != '\n') sb.Append(eol);
+                    sb.Append(extra);
+                }
+                string line = lines[pos];
+                if (fi < fields.Count && (fields[fi] >> 1) == pos) {
+                    int i = line.IndexOf('=') + 1, trim = line.TrimEnd('\r', '\n').Length;
+                    while (i < line.Length && (line[i] == ' ' || line[i] == '\t')) i++;
+                    sb.Append(line, 0, i).Append((fields[fi++] & 1) != 0 ? icon : "0").Append(line, trim, line.Length - trim);
+                } else sb.Append(line);
             }
-            string extra = "";
-            if (!fields.ContainsValue("iconfile")) extra += "IconFile=" + icon + eol;
-            if (!fields.ContainsValue("iconindex")) extra += "IconIndex=0" + eol;
-            if (extra != "") {
-                if (end > 0 && output[end-1].TrimEnd('\r','\n') == output[end-1]) extra = eol + extra;
-                output.Insert(end, extra);
+            if (end == lines.Count && extra != "") {
+                if (sb.Length > 0 && sb[sb.Length - 1] != '\r' && sb[sb.Length - 1] != '\n') sb.Append(eol);
+                sb.Append(extra);
             }
-            string text = String.Concat(output);
-            if (!ascii || icon.All(c => c < 128)) {
-                try { return encoding.GetPreamble().Concat(encoding.GetBytes(text)).ToArray(); }
+            string text = sb.ToString();
+            bool iconAscii = true;
+            if (ascii) for (int i = 0; i < icon.Length; i++) if (icon[i] >= 128) { iconAscii = false; break; }
+            if (!ascii || iconAscii) {
+                try { return Files.Concat(encoding.GetPreamble(), encoding.GetBytes(text)); }
                 catch (EncoderFallbackException) { }
             }
-            return Encoding.Unicode.GetPreamble().Concat(Encoding.Unicode.GetBytes(text)).ToArray();
+            return Files.Concat(Encoding.Unicode.GetPreamble(), Encoding.Unicode.GetBytes(text));
         }
     }
 }
