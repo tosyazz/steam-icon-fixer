@@ -1,0 +1,32 @@
+name: Windows 构建与测试
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 编译、离线测试、压缩和校验
+        shell: pwsh
+        run: .\release.ps1
+      - name: 保存通过测试的发布文件
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SteamIconFixer-Windows
+          path: |
+            release/v*/SteamIconFixer.exe
+            release/v*/SteamIconFixer.zip
+            release/v*/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
